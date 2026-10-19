@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `TlsClock::now()` returning `None` means the device does not know the time. Both verifiers then skip the certificate dates, and the `webpki` verifier logs a warning.
 - Renamed `NoClock` to `InsecureIgnoreDates`. `NoClock` remains as a deprecated alias.
 - Renamed `NoVerify` to `InsecureNoVerify`. `NoVerify` remains as a deprecated alias.
+- A decrypted record whose plaintext has no non-zero octet (for example a record with only the authentication tag) is now refused with `InvalidRecord` instead of panicking.
 
 ## 0.19.0 - 2026-06-01
 
