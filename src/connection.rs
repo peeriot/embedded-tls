@@ -1263,4 +1263,171 @@ mod tests {
         assert!(matches!(result, Ok(State::ServerVerify)), "{result:?}");
         assert_eq!(handshake.server_auth, ServerAuth::None);
     }
+
+    /// Runs `client_cert_verify` with `private_key` in the state of `after_server_hello`, so every
+    /// call signs the same transcript, and opens the record it writes with the client's
+    /// handshake traffic key, as the server does. Returns the result, the transcript hash and
+    /// the record's plaintext (the message, then its content type).
+    fn certificate_verify_record(
+        private_key: Option<&PrivateKey>,
+    ) -> (
+        Result<State, TlsError>,
+        std::vec::Vec<u8>,
+        std::vec::Vec<u8>,
+    ) {
+        let (_, mut key_schedule) = after_server_hello();
+        let transcript_hash = key_schedule
+            .transcript_hash()
+            .clone()
+            .finalize()
+            .as_ref()
+            .to_vec();
+        let mut buf = [0; 1024];
+        let mut buffer = WriteBuffer::new(&mut buf);
+        let (result, record) =
+            client_cert_verify(&mut key_schedule, private_key, &mut buffer).unwrap();
+        let mut record = record.to_vec();
+
+        // The server's view of the client's handshake traffic key, before any record.
+        let (_, mut server) = after_server_hello();
+        let write = server.write_state();
+        let (header, data) = record.split_at_mut(crate::record::RecordHeader::LEN);
+        let (plaintext, tag) = data.split_at_mut(data.len() - TAG_LEN);
+        let tag: &[u8; TAG_LEN] = (&*tag).try_into().unwrap();
+        let crypto = <Cipher as TlsAead>::new(write.get_key().unwrap());
+        TlsAead::decrypt(&crypto, &write.get_nonce().unwrap(), header, plaintext, tag).unwrap();
+        (result, transcript_hash, plaintext.to_vec())
+    }
+
+    /// The SEC1 DER of the P-256 client key of the integration tests.
+    #[cfg(feature = "p256")]
+    fn client_key_der() -> std::vec::Vec<u8> {
+        pem_parser::pem_to_der(include_str!("../tests/data/client-key.pem"))
+    }
+
+    /// The signature in the plaintext of a client `CertificateVerify` record, after checking its
+    /// framing and its `ecdsa_secp256r1_sha256` scheme.
+    #[cfg(feature = "p256")]
+    fn certificate_verify_signature(plaintext: &[u8]) -> &[u8] {
+        let (content_type, message) = plaintext.split_last().unwrap();
+        assert_eq!(*content_type, ContentType::Handshake as u8);
+        assert_eq!(message[0], HandshakeType::CertificateVerify as u8);
+        assert_eq!(
+            u32::from_be_bytes([0, message[1], message[2], message[3]]) as usize,
+            message.len() - 4
+        );
+        assert_eq!(
+            u16::from_be_bytes([message[4], message[5]]),
+            crate::SignatureScheme::EcdsaSecp256r1Sha256.as_u16()
+        );
+        let signature = &message[8..];
+        assert_eq!(
+            usize::from(u16::from_be_bytes([message[6], message[7]])),
+            signature.len()
+        );
+        signature
+    }
+
+    /// Checks `signature` over the `CertificateVerify` content of `transcript_hash` with the
+    /// public key of the client key, as the server does (RFC 8446 section 4.4.3).
+    #[cfg(feature = "p256")]
+    fn verify_client_signature(transcript_hash: &[u8], signature: &[u8]) {
+        let der = client_key_der();
+        let scalar: &[u8; 32] = crate::crypto::sec1_private_key(&der)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let key = embassy_crypto::p256::SigningKey::from_bytes(scalar)
+            .unwrap()
+            .verifying_key()
+            .unwrap();
+        let (r, s) = crate::crypto::ecdsa_signature_from_der::<32>(signature).unwrap();
+        let signature = embassy_crypto::p256::Signature::from_scalars(&r, &s).unwrap();
+        let content =
+            certificate_verify_message(b"TLS 1.3, client CertificateVerify\x00", transcript_hash)
+                .unwrap();
+        let digest = <embassy_crypto::Sha256 as TlsHash>::digest(&content);
+        key.verify_prehash(&digest, &signature).unwrap();
+    }
+
+    /// The client signs one transcript twice with its P-256 key, and both signatures verify over
+    /// the section 4.4.3 content. They differ: the registered `P256Ecdsa` driver draws a fresh
+    /// nonce for each signature, so a signer that repeats the nonce derivation for a repeated
+    /// transcript would show up here.
+    #[test]
+    #[cfg(feature = "p256")]
+    fn the_client_signs_one_transcript_with_fresh_nonces() {
+        let key = PrivateKey::from_sec1_der(&client_key_der()).unwrap();
+        let (first, first_hash, first_record) = certificate_verify_record(Some(&key));
+        let (second, second_hash, second_record) = certificate_verify_record(Some(&key));
+        assert!(matches!(first, Ok(State::ClientFinished)), "{first:?}");
+        assert!(matches!(second, Ok(State::ClientFinished)), "{second:?}");
+        assert_eq!(first_hash, second_hash);
+
+        let first_signature = certificate_verify_signature(&first_record);
+        let second_signature = certificate_verify_signature(&second_record);
+        assert_ne!(first_signature, second_signature);
+        verify_client_signature(&first_hash, first_signature);
+        verify_client_signature(&second_hash, second_signature);
+    }
+
+    /// An external signer that fails, like a secure element that refuses to sign.
+    struct FailingSigner;
+
+    impl crate::config::SigningKey for FailingSigner {
+        fn signature_scheme(&self) -> crate::SignatureScheme {
+            crate::SignatureScheme::EcdsaSecp256r1Sha256
+        }
+
+        fn sign(
+            &self,
+            _message: &[u8],
+            _out: &mut [u8],
+        ) -> Result<usize, crate::config::SigningError> {
+            Err(crate::config::SigningError::Failed { code: 1 })
+        }
+    }
+
+    /// An external signer whose signature does not fit the `CertificateVerify`.
+    struct OversizedSigner;
+
+    impl crate::config::SigningKey for OversizedSigner {
+        fn signature_scheme(&self) -> crate::SignatureScheme {
+            crate::SignatureScheme::EcdsaSecp256r1Sha256
+        }
+
+        fn sign(
+            &self,
+            _message: &[u8],
+            _out: &mut [u8],
+        ) -> Result<usize, crate::config::SigningError> {
+            Err(crate::config::SigningError::BufferTooSmall)
+        }
+    }
+
+    #[test]
+    fn a_failing_signer_fails_the_handshake_without_panicking() {
+        let key = PrivateKey::External(&FailingSigner);
+        let (result, _, plaintext) = certificate_verify_record(Some(&key));
+        assert!(matches!(result, Err(TlsError::CryptoError)), "{result:?}");
+        assert_eq!(plaintext.last(), Some(&(ContentType::Alert as u8)));
+    }
+
+    #[test]
+    fn a_signature_that_does_not_fit_fails_the_handshake_without_panicking() {
+        let key = PrivateKey::External(&OversizedSigner);
+        let (result, _, plaintext) = certificate_verify_record(Some(&key));
+        assert!(matches!(result, Err(TlsError::EncodeError)), "{result:?}");
+        assert_eq!(plaintext.last(), Some(&(ContentType::Alert as u8)));
+    }
+
+    #[test]
+    fn a_missing_private_key_fails_the_handshake_with_an_alert() {
+        let (result, _, plaintext) = certificate_verify_record(None);
+        assert!(
+            matches!(result, Err(TlsError::InvalidPrivateKey)),
+            "{result:?}"
+        );
+        assert_eq!(plaintext.last(), Some(&(ContentType::Alert as u8)));
+    }
 }
