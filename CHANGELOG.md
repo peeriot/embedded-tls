@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Renamed `NoClock` to `InsecureIgnoreDates`. `NoClock` remains as a deprecated alias.
 - Renamed `NoVerify` to `InsecureNoVerify`. `NoVerify` remains as a deprecated alias.
 - A decrypted record whose plaintext has no non-zero octet (for example a record with only the authentication tag) is now refused with `InvalidRecord` instead of panicking.
+- Once the handshake keys are installed, an unprotected record other than `change_cipher_spec` is refused with `InvalidRecord`. A plaintext `close_notify` no longer closes the connection, and a plaintext handshake message no longer reaches the handshake or panics the reader. A protected handshake message other than `NewSessionTicket` after the handshake is refused with `InvalidHandshake` instead of panicking.
 
 ## 0.19.0 - 2026-06-01
 
