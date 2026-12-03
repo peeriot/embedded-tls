@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A decrypted record whose plaintext has no non-zero octet (for example a record with only the authentication tag) is now refused with `InvalidRecord` instead of panicking.
 - Once the handshake keys are installed, an unprotected record other than `change_cipher_spec` is refused with `InvalidRecord`. A plaintext `close_notify` no longer closes the connection, and a plaintext handshake message no longer reaches the handshake or panics the reader. A protected handshake message other than `NewSessionTicket` after the handshake is refused with `InvalidHandshake` instead of panicking.
 - A server `CertificateRequest` after the server's `Certificate`, after the server selected a pre-shared key, or after an earlier `CertificateRequest`, is refused with `InvalidHandshake`; the client no longer sends its certificate in a PSK handshake. A server `Certificate` with an empty certificate list is refused with a `decode_error` alert before the verifier sees it.
+- With `mlkem`, a server hybrid key share of the wrong length is refused with `InvalidKeyShare` instead of panicking, and a build with `mlkem` and without `x25519` compiles.
 
 ## 0.19.0 - 2026-06-01
 

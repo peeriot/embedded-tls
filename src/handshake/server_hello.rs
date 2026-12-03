@@ -74,7 +74,7 @@ impl<'a> ServerHello<'a> {
     pub fn calculate_shared_secret(
         &self,
         secret: &SecretKey,
-        #[cfg(feature = "mlkem")] _kem: &DecapsulationKey<MlKem768>,
+        #[cfg(feature = "mlkem")] kem: &DecapsulationKey<MlKem768>,
     ) -> Option<Vec<u8, 64>> {
         let server_key_share = self.key_share()?;
         match server_key_share.group {
@@ -87,13 +87,12 @@ impl<'a> ServerHello<'a> {
             }
             #[cfg(all(not(feature = "x25519"), feature = "mlkem"))]
             NamedGroup::SecP256r1MLKEM768 => {
-                let mut server_public_key_bytes = [0u8; 65];
-                server_public_key_bytes.copy_from_slice(&server_key_share.opaque[..65]);
-                let server_public_key = PublicKey::from_bytes(&server_public_key_bytes);
+                // The uncompressed P-256 share, then the ML-KEM-768 ciphertext. A share of
+                // another length is refused instead of panicking.
+                let (ecdh_share, kem_ciphertext) = server_key_share.opaque.split_at_checked(65)?;
+                let server_public_key = PublicKey::from_sec1(ecdh_share.try_into().ok()?).ok()?;
                 let pubkey_secret = secret.diffie_hellman(&server_public_key).ok()?;
-                let decap_secret = _kem
-                    .decapsulate_slice(&server_key_share.opaque[65..])
-                    .ok()?;
+                let decap_secret = kem.decapsulate_slice(kem_ciphertext).ok()?;
                 let mut hybrid = Vec::new();
                 hybrid.extend_from_slice(pubkey_secret.as_bytes()).ok()?; // 32 bytes X coordinate
                 hybrid.extend_from_slice(&decap_secret).ok()?;
@@ -108,13 +107,13 @@ impl<'a> ServerHello<'a> {
             }
             #[cfg(all(feature = "x25519", feature = "mlkem"))]
             NamedGroup::X25519MLKEM768 => {
-                let mut server_public_key_bytes = [0u8; 32];
-                server_public_key_bytes.copy_from_slice(&server_key_share.opaque[1088..]);
-                let server_public_key = PublicKey::from_bytes(&server_public_key_bytes);
+                // The ML-KEM-768 ciphertext, then the X25519 share. A share of another length
+                // is refused instead of panicking.
+                let (kem_ciphertext, ecdh_share) =
+                    server_key_share.opaque.split_at_checked(1088)?;
+                let server_public_key = PublicKey::from_bytes(ecdh_share.try_into().ok()?);
                 let pubkey_secret = secret.diffie_hellman(&server_public_key).ok()?;
-                let decap_secret = _kem
-                    .decapsulate_slice(&server_key_share.opaque[..1088])
-                    .ok()?;
+                let decap_secret = kem.decapsulate_slice(kem_ciphertext).ok()?;
                 let mut hybrid = Vec::new();
                 hybrid.extend_from_slice(&decap_secret).ok()?;
                 hybrid.extend_from_slice(pubkey_secret.as_bytes()).ok()?;
@@ -124,6 +123,86 @@ impl<'a> ServerHello<'a> {
                 warn!("Unknown group: {:?}", g);
                 None
             }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "mlkem"))]
+mod tests {
+    use super::*;
+    use ml_kem::FromSeed;
+
+    /// A `ServerHello` whose `key_share` extension carries `group` and `share`.
+    fn server_hello_bytes(group: NamedGroup, share: &[u8]) -> std::vec::Vec<u8> {
+        let mut extensions = std::vec![0x00, 0x33];
+        extensions.extend_from_slice(&(4 + share.len() as u16).to_be_bytes());
+        extensions.extend_from_slice(&group.as_u16().to_be_bytes());
+        extensions.extend_from_slice(&(share.len() as u16).to_be_bytes());
+        extensions.extend_from_slice(share);
+        let mut hello = std::vec![0x03, 0x03];
+        hello.extend_from_slice(&[0; 32]);
+        hello.extend_from_slice(&[0x00, 0x13, 0x01, 0x00]);
+        hello.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+        hello.extend_from_slice(&extensions);
+        hello
+    }
+
+    /// The server's hybrid share: a valid ECDH share and a made-up ML-KEM ciphertext of
+    /// `ciphertext_len` bytes, in the order of the build's hybrid group.
+    #[cfg(not(feature = "x25519"))]
+    fn hybrid_share(ciphertext_len: usize) -> (NamedGroup, std::vec::Vec<u8>) {
+        let ecdh = SecretKey::generate()
+            .unwrap()
+            .public_key()
+            .unwrap()
+            .to_sec1();
+        let mut share = ecdh.to_vec();
+        share.extend(core::iter::repeat_n(0x5a, ciphertext_len));
+        (NamedGroup::SecP256r1MLKEM768, share)
+    }
+
+    #[cfg(feature = "x25519")]
+    fn hybrid_share(ciphertext_len: usize) -> (NamedGroup, std::vec::Vec<u8>) {
+        let ecdh = SecretKey::generate()
+            .unwrap()
+            .public_key()
+            .unwrap()
+            .to_bytes();
+        let mut share = std::vec![0x5a; ciphertext_len];
+        share.extend_from_slice(&ecdh);
+        (NamedGroup::X25519MLKEM768, share)
+    }
+
+    /// The shared secret of a fresh client key and a fixed ML-KEM key with a server that sends
+    /// `share` for `group`.
+    fn shared_secret(group: NamedGroup, share: &[u8]) -> Option<Vec<u8, 64>> {
+        let bytes = server_hello_bytes(group, share);
+        let hello = ServerHello::parse(&mut ParseBuffer::new(&bytes)).unwrap();
+        let secret = SecretKey::generate().unwrap();
+        let kem = MlKem768::from_seed(&[7; 64].into()).0;
+        hello.calculate_shared_secret(&secret, &kem)
+    }
+
+    /// ML-KEM rejects implicitly, so a made-up ciphertext of the right length yields a secret.
+    #[test]
+    fn a_hybrid_share_of_the_right_length_yields_a_secret() {
+        let (group, share) = hybrid_share(1088);
+        assert_eq!(shared_secret(group, &share).map(|s| s.len()), Some(64));
+    }
+
+    #[test]
+    fn a_hybrid_share_with_a_short_or_long_ciphertext_is_refused() {
+        for len in [0, 1, 1087, 1089] {
+            let (group, share) = hybrid_share(len);
+            assert!(shared_secret(group, &share).is_none(), "{len}");
+        }
+    }
+
+    #[test]
+    fn a_hybrid_share_shorter_than_its_ecdh_part_is_refused() {
+        let (group, _) = hybrid_share(0);
+        for len in [0, 1, 31, 64] {
+            assert!(shared_secret(group, &std::vec![4; len]).is_none(), "{len}");
         }
     }
 }
