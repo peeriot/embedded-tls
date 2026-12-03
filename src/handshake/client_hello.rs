@@ -278,8 +278,8 @@ mod tests {
     use crate::extensions::ExtensionType;
     use crate::extensions::extension_data::signature_algorithms::SignatureScheme;
 
-    /// The extension types in the `ClientHello` that `config` produces, in order.
-    fn extension_types(config: &TlsConfig) -> std::vec::Vec<u16> {
+    /// The extensions in the `ClientHello` that `config` produces, in order, as type and body.
+    fn extensions(config: &TlsConfig) -> std::vec::Vec<(u16, std::vec::Vec<u8>)> {
         let hello = ClientHello::<Aes128GcmSha256>::new(config).unwrap();
         let mut bytes = [0; 4096];
         let mut buf = CryptoBuffer::wrap(&mut bytes);
@@ -287,12 +287,49 @@ mod tests {
         // The version, random, empty session ID, one cipher suite, one compression method and
         // the extensions' length come first.
         let mut extensions = &buf.as_slice()[2 + 32 + 1 + 4 + 2 + 2..];
-        let mut types = std::vec::Vec::new();
+        let mut found = std::vec::Vec::new();
         while let [high, low, len_high, len_low, rest @ ..] = extensions {
-            types.push(u16::from_be_bytes([*high, *low]));
-            extensions = &rest[usize::from(u16::from_be_bytes([*len_high, *len_low]))..];
+            let len = usize::from(u16::from_be_bytes([*len_high, *len_low]));
+            let (body, next) = rest.split_at(len);
+            found.push((u16::from_be_bytes([*high, *low]), body.to_vec()));
+            extensions = next;
+        }
+        found
+    }
+
+    /// The extension types in the `ClientHello` that `config` produces, in order.
+    fn extension_types(config: &TlsConfig) -> std::vec::Vec<u16> {
+        let mut types = std::vec::Vec::new();
+        for (ty, _) in extensions(config) {
+            types.push(ty);
         }
         types
+    }
+
+    /// The bodies of the `signature_algorithms` extensions in the `ClientHello` that `config`
+    /// produces.
+    fn signature_algorithms_bodies(config: &TlsConfig) -> std::vec::Vec<std::vec::Vec<u8>> {
+        let mut bodies = std::vec::Vec::new();
+        for (ty, body) in extensions(config) {
+            if ty == ExtensionType::SignatureAlgorithms as u16 {
+                bodies.push(body);
+            }
+        }
+        bodies
+    }
+
+    #[test]
+    fn signature_algorithms_holds_exactly_the_configured_schemes() {
+        let schemes = [
+            SignatureScheme::MlDsa65,
+            SignatureScheme::EcdsaSecp256r1Sha256,
+        ];
+        let config = TlsConfig::new().with_signature_schemes(&schemes);
+        // Sent once: a u16 list length, then each code point in the configured order.
+        assert_eq!(
+            signature_algorithms_bodies(&config),
+            [[0x00, 0x04, 0x09, 0x05, 0x04, 0x03]]
+        );
     }
 
     #[test]

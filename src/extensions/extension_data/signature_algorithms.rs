@@ -162,3 +162,36 @@ impl<const N: usize> SignatureAlgorithms<N> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ml_dsa_65_round_trips_as_0x0905() {
+        assert_eq!(SignatureScheme::MlDsa65.as_u16(), 0x0905);
+        let mut buf = ParseBuffer::new(&[0x09, 0x05]);
+        assert_eq!(
+            SignatureScheme::parse(&mut buf).unwrap(),
+            SignatureScheme::MlDsa65
+        );
+    }
+
+    #[test]
+    fn a_list_with_ml_dsa_65_round_trips() {
+        let list = SignatureAlgorithms::<4> {
+            supported_signature_algorithms: Vec::from_slice(&[
+                SignatureScheme::MlDsa65,
+                SignatureScheme::EcdsaSecp256r1Sha256,
+            ])
+            .unwrap(),
+        };
+        let mut bytes = [0; 16];
+        let mut buf = CryptoBuffer::wrap(&mut bytes);
+        list.encode(&mut buf).unwrap();
+        assert_eq!(buf.as_slice(), [0x00, 0x04, 0x09, 0x05, 0x04, 0x03]);
+
+        let parsed = SignatureAlgorithms::<4>::parse(&mut ParseBuffer::new(buf.as_slice()));
+        assert_eq!(parsed.unwrap(), list);
+    }
+}

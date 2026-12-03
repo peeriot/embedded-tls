@@ -11,6 +11,9 @@ pub use crate::extensions::extension_data::max_fragment_length::MaxFragmentLengt
 
 pub const TLS_RECORD_OVERHEAD: usize = 128;
 
+/// The most signature schemes a [`TlsConfig`] offers in `signature_algorithms`.
+pub const MAX_SIGNATURE_SCHEMES: usize = 25;
+
 /// Represents a TLS 1.3 cipher suite
 pub trait TlsCipherSuite {
     const CODE_POINT: u16;
@@ -128,7 +131,7 @@ pub struct TlsConfig<'a> {
     pub(crate) server_name: Option<&'a str>,
     pub(crate) alpn_protocols: Option<&'a [&'a [u8]]>,
     pub(crate) psk: Option<(&'a [u8], Vec<&'a [u8], 4>)>,
-    pub(crate) signature_schemes: Vec<SignatureScheme, 25>,
+    pub(crate) signature_schemes: Vec<SignatureScheme, MAX_SIGNATURE_SCHEMES>,
     pub(crate) named_groups: Vec<NamedGroup, 13>,
     pub(crate) max_fragment_length: Option<MaxFragmentLength>,
 }
@@ -461,6 +464,20 @@ impl<'a> TlsConfig<'a> {
         self
     }
 
+    /// Offers exactly `schemes`, in this order, in `signature_algorithms`, in place of the
+    /// schemes the features enabled.
+    ///
+    /// The verifier must be able to check every scheme offered. A list of more than
+    /// [`MAX_SIGNATURE_SCHEMES`] leaves the configuration unchanged. An empty list leaves the
+    /// extension out, so the client can only authenticate the server with a pre-shared key
+    /// (see [`TlsConfig::new`]).
+    pub fn with_signature_schemes(mut self, schemes: &[SignatureScheme]) -> Self {
+        if let Ok(schemes) = Vec::from_slice(schemes) {
+            self.signature_schemes = schemes;
+        }
+        self
+    }
+
     /// Sets the name the server's certificate must match, a DNS name or an IP address.
     ///
     /// It is sent as SNI, unless it is an IP address (RFC 6066, section 3). The verifiers refuse a
@@ -623,6 +640,30 @@ mod tests {
         let key = PrivateKey::External(&TooBig);
         let mut out = Vec::<u8, 128>::new();
         assert!(key.sign(b"hello", &mut out).is_err());
+    }
+
+    #[test]
+    fn configured_schemes_replace_the_feature_schemes() {
+        let schemes = [
+            SignatureScheme::MlDsa65,
+            SignatureScheme::EcdsaSecp256r1Sha256,
+        ];
+        let config = TlsConfig::new().with_signature_schemes(&schemes);
+        assert_eq!(config.signature_schemes.as_slice(), &schemes);
+    }
+
+    #[test]
+    fn too_many_schemes_leave_the_config_unchanged() {
+        let schemes = [SignatureScheme::MlDsa65; MAX_SIGNATURE_SCHEMES + 1];
+        let config = TlsConfig::new().with_signature_schemes(&schemes);
+        assert_eq!(config.signature_schemes, TlsConfig::new().signature_schemes);
+    }
+
+    #[test]
+    fn the_maximum_number_of_schemes_is_accepted() {
+        let schemes = [SignatureScheme::MlDsa65; MAX_SIGNATURE_SCHEMES];
+        let config = TlsConfig::new().with_signature_schemes(&schemes);
+        assert_eq!(config.signature_schemes.as_slice(), &schemes);
     }
 
     fn advertises(scheme: SignatureScheme) -> bool {
