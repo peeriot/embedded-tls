@@ -1,4 +1,4 @@
-#![cfg(feature = "p256")]
+#![cfg(feature = "p256-key")]
 
 use embedded_io_adapters::tokio_1::FromTokio;
 use rustls::server::AllowAnyAuthenticatedClient;

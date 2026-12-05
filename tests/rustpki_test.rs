@@ -166,6 +166,7 @@ async fn test_server_certificate_validation() {
 }
 
 #[tokio::test]
+#[cfg(feature = "p256-key")]
 async fn test_mutual_certificate_validation() {
     use embedded_tls::*;
 

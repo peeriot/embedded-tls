@@ -8,9 +8,14 @@
 
 use core::fmt::Debug;
 
-#[cfg(any(feature = "p256", feature = "p384", test))]
+#[cfg(any(feature = "p256-key", feature = "p384", test))]
 use der::Encode;
-#[cfg(any(feature = "p256", feature = "p384", test))]
+#[cfg(any(
+    feature = "p256-key",
+    feature = "p384",
+    all(any(feature = "rustpki", feature = "webpki"), feature = "p256"),
+    test
+))]
 use der::asn1::UintRef;
 use der::asn1::{AnyRef, BitStringRef, OctetStringRef};
 use der::{Decode, Sequence};
@@ -249,7 +254,12 @@ impl<H: TlsHash> Hkdf<H> {
 
 /// `ECDSA-Sig-Value` (RFC 3279 section 2.2.3): the encoding of ECDSA signatures in
 /// both TLS `CertificateVerify` messages and X.509 certificates.
-#[cfg(any(feature = "p256", feature = "p384", test))]
+#[cfg(any(
+    feature = "p256-key",
+    feature = "p384",
+    all(any(feature = "rustpki", feature = "webpki"), feature = "p256"),
+    test
+))]
 #[derive(Sequence)]
 struct EcdsaSigValue<'a> {
     r: UintRef<'a>,
@@ -301,7 +311,7 @@ pub(crate) fn ecdsa_signature_from_der<const N: usize>(
 }
 
 /// Encode an ECDSA signature `(r, s)` as a DER `ECDSA-Sig-Value`.
-#[cfg(any(feature = "p256", feature = "p384", test))]
+#[cfg(any(feature = "p256-key", feature = "p384", test))]
 pub(crate) fn ecdsa_signature_to_der<const N: usize>(
     r: &[u8],
     s: &[u8],
@@ -377,7 +387,7 @@ pub(crate) fn verify_ecdsa_p384(
 }
 
 /// Sign `message` with ECDSA/P-256 over SHA-256, writing the DER-encoded signature to `out`.
-#[cfg(feature = "p256")]
+#[cfg(feature = "p256-key")]
 pub(crate) fn sign_ecdsa_p256<const N: usize>(
     key: &embassy_crypto::p256::SigningKey,
     message: &[u8],

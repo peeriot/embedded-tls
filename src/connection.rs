@@ -1322,14 +1322,14 @@ mod tests {
     }
 
     /// The SEC1 DER of the P-256 client key of the integration tests.
-    #[cfg(feature = "p256")]
+    #[cfg(feature = "p256-key")]
     fn client_key_der() -> std::vec::Vec<u8> {
         pem_parser::pem_to_der(include_str!("../tests/data/client-key.pem"))
     }
 
     /// The signature in the plaintext of a client `CertificateVerify` record, after checking its
     /// framing and its `ecdsa_secp256r1_sha256` scheme.
-    #[cfg(feature = "p256")]
+    #[cfg(feature = "p256-key")]
     fn certificate_verify_signature(plaintext: &[u8]) -> &[u8] {
         let (content_type, message) = plaintext.split_last().unwrap();
         assert_eq!(*content_type, ContentType::Handshake as u8);
@@ -1352,7 +1352,7 @@ mod tests {
 
     /// Checks `signature` over the `CertificateVerify` content of `transcript_hash` with the
     /// public key of the client key, as the server does (RFC 8446 section 4.4.3).
-    #[cfg(feature = "p256")]
+    #[cfg(feature = "p256-key")]
     fn verify_client_signature(transcript_hash: &[u8], signature: &[u8]) {
         let der = client_key_der();
         let scalar: &[u8; 32] = crate::crypto::sec1_private_key(&der)
@@ -1377,7 +1377,7 @@ mod tests {
     /// nonce for each signature, so a signer that repeats the nonce derivation for a repeated
     /// transcript would show up here.
     #[test]
-    #[cfg(feature = "p256")]
+    #[cfg(feature = "p256-key")]
     fn the_client_signs_one_transcript_with_fresh_nonces() {
         let key = PrivateKey::from_sec1_der(&client_key_der()).unwrap();
         let (first, first_hash, first_record) = certificate_verify_record(Some(&key));

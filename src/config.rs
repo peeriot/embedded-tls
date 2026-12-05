@@ -218,7 +218,7 @@ impl From<SigningError> for TlsError {
 #[allow(clippy::large_enum_variant)]
 pub enum PrivateKey {
     /// ECDSA over P-256 with SHA-256 (`ecdsa_secp256r1_sha256`).
-    #[cfg(feature = "p256")]
+    #[cfg(feature = "p256-key")]
     EcdsaP256(embassy_crypto::p256::SigningKey),
     /// ECDSA over P-384 with SHA-384 (`ecdsa_secp384r1_sha384`).
     #[cfg(feature = "p384")]
@@ -249,10 +249,12 @@ impl PrivateKey {
 
     /// Load an EC private key from its raw big-endian scalar.
     ///
-    /// The curve is selected by the size of the scalar: 32 bytes for P-256, 48 bytes for P-384.
+    /// The curve is selected by the size of the scalar: 32 bytes for P-256 (feature `p256-key`),
+    /// 48 bytes for P-384 (feature `p384`). Any other size, or a curve whose feature is off, fails
+    /// with [`TlsError::InvalidPrivateKey`].
     pub fn from_ec_bytes(scalar: &[u8]) -> Result<Self, TlsError> {
         match scalar.len() {
-            #[cfg(feature = "p256")]
+            #[cfg(feature = "p256-key")]
             32 => embassy_crypto::p256::SigningKey::from_bytes(unwrap!(scalar.try_into()))
                 .map(Self::EcdsaP256)
                 .map_err(|_| TlsError::InvalidPrivateKey),
@@ -269,7 +271,7 @@ impl PrivateKey {
     pub fn signature_scheme(&self) -> SignatureScheme {
         // A place expression, so that the match is exhaustive when no algorithm is enabled.
         match *self {
-            #[cfg(feature = "p256")]
+            #[cfg(feature = "p256-key")]
             Self::EcdsaP256(_) => SignatureScheme::EcdsaSecp256r1Sha256,
             #[cfg(feature = "p384")]
             Self::EcdsaP384(_) => SignatureScheme::EcdsaSecp384r1Sha384,
@@ -284,7 +286,7 @@ impl PrivateKey {
     /// Sign `message`, writing the TLS encoding of the signature to `out`.
     #[cfg_attr(
         not(any(
-            feature = "p256",
+            feature = "p256-key",
             feature = "p384",
             feature = "ed25519",
             feature = "rsa"
@@ -297,7 +299,7 @@ impl PrivateKey {
         out: &mut Vec<u8, N>,
     ) -> Result<(), TlsError> {
         match *self {
-            #[cfg(feature = "p256")]
+            #[cfg(feature = "p256-key")]
             Self::EcdsaP256(ref key) => crate::crypto::sign_ecdsa_p256(key, message, out),
             #[cfg(feature = "p384")]
             Self::EcdsaP384(ref key) => crate::crypto::sign_ecdsa_p384(key, message, out),
@@ -664,6 +666,17 @@ mod tests {
         let schemes = [SignatureScheme::MlDsa65; MAX_SIGNATURE_SCHEMES];
         let config = TlsConfig::new().with_signature_schemes(&schemes);
         assert_eq!(config.signature_schemes.as_slice(), &schemes);
+    }
+
+    /// Without `p256-key` the crate holds no raw P-256 key: a P-256 scalar is refused, and a
+    /// client signs through `PrivateKey::External`.
+    #[test]
+    #[cfg(not(feature = "p256-key"))]
+    fn a_raw_p256_key_needs_the_p256_key_feature() {
+        assert!(matches!(
+            PrivateKey::from_ec_bytes(&[1; 32]),
+            Err(TlsError::InvalidPrivateKey)
+        ));
     }
 
     fn advertises(scheme: SignatureScheme) -> bool {
