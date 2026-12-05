@@ -16,6 +16,7 @@ use crate::config::{TlsCipherSuite, TlsConfig};
 #[cfg(feature = "psk")]
 use crate::crypto::ByteArray;
 use crate::crypto::TlsHash;
+#[cfg(feature = "alpn")]
 use crate::extensions::extension_data::alpn::AlpnProtocolNameList;
 use crate::extensions::extension_data::key_share::{KeyShareClientHello, KeyShareEntry};
 #[cfg(feature = "psk")]
@@ -139,6 +140,7 @@ where
                     .encode(buf)?;
             }
 
+            #[cfg(feature = "alpn")]
             if let Some(alpn_protocols) = self.config.alpn_protocols {
                 let mut protos = Vec::new();
                 for p in alpn_protocols {

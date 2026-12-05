@@ -40,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With `mlkem`, a server hybrid key share of the wrong length is refused with `InvalidKeyShare` instead of panicking, and a build with `mlkem` and without `x25519` compiles.
 - `PrivateKey::EcdsaP256` needs the new default feature `p256-key`. Without it the crate links no P-256 signing code, `from_sec1_der` and `from_ec_bytes` refuse a P-256 key, and a client signs through `PrivateKey::External`. `p256` alone keeps the P-256 key exchange and signature verification.
 - `TlsConfig::with_psk` needs the new default feature `psk`. Without it the client offers no pre-shared key, computes no binder, and refuses a server that selects one.
+- `TlsConfig::with_alpn` needs the new default feature `alpn`. Without it the client offers no ALPN, and an ALPN extension in `EncryptedExtensions` aborts the handshake with an `illegal_parameter` alert, the refusal of an extension the crate does not take in that message. RFC 8446 section 4.2 names `unsupported_extension` for an unsolicited extension response; both abort the handshake. With it, an ALPN the client did not offer is still ignored.
 
 ## 0.19.0 - 2026-06-01
 

@@ -1,8 +1,9 @@
+#[cfg(feature = "alpn")]
+use crate::extensions::extension_data::alpn::AlpnProtocolNameList;
 #[cfg(feature = "psk")]
 use crate::extensions::extension_data::pre_shared_key::PreSharedKeyClientHello;
 use crate::extensions::{
     extension_data::{
-        alpn::AlpnProtocolNameList,
         key_share::{KeyShareClientHello, KeyShareServerHello},
         max_fragment_length::MaxFragmentLength,
         pre_shared_key::PreSharedKeyServerHello,
@@ -33,6 +34,7 @@ extension_group! {
         StatusRequest(Unimplemented<'a>),
         UseSrtp(Unimplemented<'a>),
         Heartbeat(Unimplemented<'a>),
+        #[cfg(feature = "alpn")]
         ApplicationLayerProtocolNegotiation(AlpnProtocolNameList<'a>),
         SignedCertificateTimestamp(Unimplemented<'a>),
         ClientCertificateType(Unimplemented<'a>),
@@ -64,6 +66,10 @@ extension_group! {
         SupportedGroups(SupportedGroups<13>),
         UseSrtp(Unimplemented<'a>),
         Heartbeat(Unimplemented<'a>),
+        // Without `alpn` the client offers none, so an ALPN from the server is unsolicited and
+        // falls through to the refusal, illegal_parameter. RFC 8446, section 4.2, names
+        // unsupported_extension for an unsolicited response; both abort the handshake.
+        #[cfg(feature = "alpn")]
         ApplicationLayerProtocolNegotiation(AlpnProtocolNameList<'a>),
         ClientCertificateType(Unimplemented<'a>),
         ServerCertificateType(Unimplemented<'a>),

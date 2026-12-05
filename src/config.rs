@@ -129,6 +129,7 @@ where
 #[must_use = "TlsConfig does nothing unless consumed"]
 pub struct TlsConfig<'a> {
     pub(crate) server_name: Option<&'a str>,
+    #[cfg(feature = "alpn")]
     pub(crate) alpn_protocols: Option<&'a [&'a [u8]]>,
     #[cfg(feature = "psk")]
     pub(crate) psk: Option<(&'a [u8], Vec<&'a [u8], 4>)>,
@@ -395,6 +396,7 @@ impl<'a> TlsConfig<'a> {
             #[cfg(feature = "psk")]
             psk: None,
             server_name: None,
+            #[cfg(feature = "alpn")]
             alpn_protocols: None,
         };
 
@@ -496,6 +498,7 @@ impl<'a> TlsConfig<'a> {
     /// The server will select one of the offered protocols and echo it back
     /// in EncryptedExtensions. This is required for endpoints that multiplex
     /// protocols on a single port (e.g. AWS IoT Core MQTT over port 443).
+    #[cfg(feature = "alpn")]
     pub fn with_alpn(mut self, protocols: &'a [&'a [u8]]) -> Self {
         self.alpn_protocols = Some(protocols);
         self

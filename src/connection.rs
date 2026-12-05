@@ -1051,6 +1051,53 @@ mod tests {
         assert_eq!(handshake.server_auth, ServerAuth::None);
     }
 
+    /// `EncryptedExtensions` holding `extensions`, each given as type and body.
+    fn encrypted_extensions(extensions: &[(u16, &[u8])]) -> std::vec::Vec<u8> {
+        let mut list = std::vec::Vec::new();
+        for (extension_type, body) in extensions {
+            list.extend_from_slice(&extension_type.to_be_bytes());
+            list.extend_from_slice(&(body.len() as u16).to_be_bytes());
+            list.extend_from_slice(body);
+        }
+        let mut message = (list.len() as u16).to_be_bytes().to_vec();
+        message.extend_from_slice(&list);
+        handshake_message(HandshakeType::EncryptedExtensions, &message)
+    }
+
+    #[test]
+    fn encrypted_extensions_without_extensions_are_accepted() {
+        let (mut handshake, mut key_schedule) = after_server_hello();
+        let result = verify(
+            &mut handshake,
+            &mut key_schedule,
+            &encrypted_extensions(&[]),
+        );
+        assert!(matches!(result, Ok(State::ServerVerify)), "{result:?}");
+    }
+
+    /// RFC 8446, Section 4.2: an extension response the client did not ask for aborts the
+    /// handshake. Without `alpn` the client offers no ALPN, so one in `EncryptedExtensions`, here
+    /// selecting `h2`, is refused with the extension group's illegal_parameter (the RFC names
+    /// unsupported_extension).
+    #[test]
+    #[cfg(not(feature = "alpn"))]
+    fn an_unsolicited_alpn_aborts_the_handshake() {
+        let alpn = crate::extensions::ExtensionType::ApplicationLayerProtocolNegotiation as u16;
+        let (mut handshake, mut key_schedule) = after_server_hello();
+        let message = encrypted_extensions(&[(alpn, &[0, 3, 2, b'h', b'2'])]);
+        let result = verify(&mut handshake, &mut key_schedule, &message);
+        assert!(
+            matches!(
+                result,
+                Err(TlsError::AbortHandshake(
+                    AlertLevel::Fatal,
+                    AlertDescription::IllegalParameter
+                ))
+            ),
+            "{result:?}"
+        );
+    }
+
     /// A verifier that must not be consulted.
     struct UnreachableVerifier;
 
