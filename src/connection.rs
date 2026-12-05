@@ -1494,7 +1494,7 @@ mod tests {
             .finalize()
             .as_ref()
             .to_vec();
-        let mut buf = [0; 1024];
+        let mut buf = [0; 4096];
         let mut buffer = WriteBuffer::new(&mut buf);
         let (result, record) =
             client_cert_verify(&mut key_schedule, private_key, &mut buffer).unwrap();
@@ -1581,6 +1581,48 @@ mod tests {
         assert_ne!(first_signature, second_signature);
         verify_client_signature(&first_hash, first_signature);
         verify_client_signature(&second_hash, second_signature);
+    }
+
+    /// An external signer of `mldsa44` signatures, 2,420 bytes, each byte the length's low byte.
+    #[cfg(feature = "mldsa44-external")]
+    struct MlDsa44Signer;
+
+    #[cfg(feature = "mldsa44-external")]
+    impl crate::config::SigningKey for MlDsa44Signer {
+        fn signature_scheme(&self) -> crate::SignatureScheme {
+            crate::SignatureScheme::MlDsa44
+        }
+
+        fn sign(
+            &self,
+            _message: &[u8],
+            out: &mut [u8],
+        ) -> Result<usize, crate::config::SigningError> {
+            let signature = out
+                .get_mut(..2420)
+                .ok_or(crate::config::SigningError::BufferTooSmall)?;
+            signature.fill(2420u16 as u8);
+            Ok(signature.len())
+        }
+    }
+
+    /// The client's `CertificateVerify` carries an external key's ML-DSA-44 signature whole,
+    /// under `mldsa44`.
+    #[test]
+    #[cfg(feature = "mldsa44-external")]
+    fn an_ml_dsa_44_signature_goes_out_whole() {
+        let key = PrivateKey::External(&MlDsa44Signer);
+        let (result, _, plaintext) = certificate_verify_record(Some(&key));
+        assert!(matches!(result, Ok(State::ClientFinished)), "{result:?}");
+        let (content_type, message) = plaintext.split_last().unwrap();
+        assert_eq!(*content_type, ContentType::Handshake as u8);
+        assert_eq!(message[0], HandshakeType::CertificateVerify as u8);
+        assert_eq!(
+            u16::from_be_bytes([message[4], message[5]]),
+            crate::SignatureScheme::MlDsa44.as_u16()
+        );
+        assert_eq!(u16::from_be_bytes([message[6], message[7]]), 2420);
+        assert_eq!(message[8..], [2420u16 as u8; 2420]);
     }
 
     /// An external signer that fails, like a secure element that refuses to sign.

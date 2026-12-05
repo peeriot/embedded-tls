@@ -72,4 +72,7 @@ mlkem = ["dep:dhkem", "dep:ml-kem"]
 # The hybrid groups' ML-KEM-768 through a `Kem768` implementation outside this crate, set with
 # `TlsContext::with_kem`, in place of `mlkem`'s RustCrypto ML-KEM. The two exclude each other.
 mlkem-external = []
+# The client's `CertificateVerify` holds an ML-DSA-44 signature, 2,420 bytes, which a
+# `PrivateKey::External` signing `mldsa44` (0x0904) writes.
+mldsa44-external = []
 exporter = []

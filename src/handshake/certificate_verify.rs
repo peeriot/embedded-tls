@@ -35,9 +35,12 @@ impl<'a> CertificateVerifyRef<'a> {
 // RSA2048 -> 256 bytes
 // RSA3072 -> 384 bytee
 // RSA4096 -> 512 bytes
-#[cfg(feature = "rsa")]
+// ML-DSA-44 -> 2420 bytes (FIPS 204 Table 2)
+#[cfg(feature = "mldsa44-external")]
+const SIGNATURE_SIZE: usize = 2420;
+#[cfg(all(feature = "rsa", not(feature = "mldsa44-external")))]
 const SIGNATURE_SIZE: usize = 512;
-#[cfg(not(feature = "rsa"))]
+#[cfg(not(any(feature = "rsa", feature = "mldsa44-external")))]
 const SIGNATURE_SIZE: usize = 104;
 
 #[derive(Debug)]
