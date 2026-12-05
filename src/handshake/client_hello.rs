@@ -9,9 +9,13 @@ use embassy_crypto::p256::SecretKey;
 use embassy_crypto::x25519::SecretKey;
 #[cfg(all(feature = "mlkem"))]
 use ml_kem::{DecapsulationKey, FromSeed, KeyExport, MlKem768};
+#[cfg(feature = "mlkem-external")]
+use zeroize::Zeroizing;
 
 use crate::TlsError;
 use crate::buffer::CryptoBuffer;
+#[cfg(feature = "mlkem-external")]
+use crate::config::Kem768;
 use crate::config::{TlsCipherSuite, TlsConfig};
 #[cfg(feature = "psk")]
 use crate::crypto::ByteArray;
@@ -44,17 +48,28 @@ where
     pub(crate) secret: SecretKey,
     #[cfg(feature = "mlkem")]
     pub(crate) kem: DecapsulationKey<MlKem768>,
+    /// The ML-KEM-768 encapsulation key of the hybrid share; `None` when no hybrid group is
+    /// offered.
+    #[cfg(feature = "mlkem-external")]
+    kem_encapsulation_key: Option<[u8; 1184]>,
 }
 
 impl<'config, CipherSuite> ClientHello<'config, CipherSuite>
 where
     CipherSuite: TlsCipherSuite,
 {
-    pub fn new(config: &'config TlsConfig<'config>) -> Result<Self, TlsError> {
+    pub fn new(
+        config: &'config TlsConfig<'config>,
+        #[cfg(feature = "mlkem-external")] kem: Option<&mut (dyn Kem768 + '_)>,
+    ) -> Result<Self, TlsError> {
         // RFC 9846, section 9.2: a ClientHello without a pre-shared key must offer signature
         // schemes, and a server that receives one without either aborts the handshake.
         if config.signature_schemes.is_empty() && config.offered_psk().is_none() {
             return Err(TlsError::MissingPsk);
+        }
+        // A group list that `TlsConfig::with_named_groups` refused offers no group.
+        if config.named_groups.is_empty() {
+            return Err(TlsError::EncodeError);
         }
 
         let mut random = [0; 32];
@@ -69,6 +84,9 @@ where
         #[cfg(feature = "mlkem")]
         let kem = MlKem768::from_seed(&kem_seed.into()).0;
 
+        #[cfg(feature = "mlkem-external")]
+        let kem_encapsulation_key = external_kem_keypair(config, kem)?;
+
         Ok(Self {
             config,
             random,
@@ -76,6 +94,8 @@ where
             secret,
             #[cfg(feature = "mlkem")]
             kem,
+            #[cfg(feature = "mlkem-external")]
+            kem_encapsulation_key,
         })
     }
 
@@ -187,48 +207,63 @@ where
             .map_err(|_| TlsError::CryptoError)?
             .to_bytes();
 
+        #[cfg(feature = "mlkem")]
+        let kem_encapsulation_key = Some(self.kem.encapsulation_key().to_bytes());
+        #[cfg(feature = "mlkem-external")]
+        let kem_encapsulation_key = self.kem_encapsulation_key;
+
         // concat(pubkey + ek) for SecP256r1MlKem768 (65+1184 = 1249 bytes)
-        #[cfg(all(not(feature = "x25519"), feature = "mlkem"))]
+        #[cfg(all(
+            not(feature = "x25519"),
+            any(feature = "mlkem", feature = "mlkem-external")
+        ))]
         let mut hybrid: Vec<u8, 1249> = Vec::new();
-        #[cfg(all(not(feature = "x25519"), feature = "mlkem"))]
-        hybrid.extend_from_slice(&public_key).unwrap();
-        #[cfg(all(not(feature = "x25519"), feature = "mlkem"))]
-        hybrid.extend(self.kem.encapsulation_key().to_bytes());
+        #[cfg(all(
+            not(feature = "x25519"),
+            any(feature = "mlkem", feature = "mlkem-external")
+        ))]
+        if let Some(ek) = &kem_encapsulation_key {
+            hybrid.extend_from_slice(&public_key).unwrap();
+            hybrid.extend_from_slice(ek).unwrap();
+        }
 
         // concat(ek + pubkey) for x25519MlKem768 (1184+32 = 1216 bytes)
-        #[cfg(all(feature = "x25519", feature = "mlkem"))]
+        #[cfg(all(feature = "x25519", any(feature = "mlkem", feature = "mlkem-external")))]
         let mut hybrid: Vec<u8, 1216> = Vec::new();
-        #[cfg(all(feature = "x25519", feature = "mlkem"))]
-        hybrid.extend(self.kem.encapsulation_key().to_bytes());
-        #[cfg(all(feature = "x25519", feature = "mlkem"))]
-        hybrid.extend_from_slice(&public_key).unwrap();
+        #[cfg(all(feature = "x25519", any(feature = "mlkem", feature = "mlkem-external")))]
+        if let Some(ek) = &kem_encapsulation_key {
+            hybrid.extend_from_slice(ek).unwrap();
+            hybrid.extend_from_slice(&public_key).unwrap();
+        }
 
-        ClientHelloExtension::KeyShare(KeyShareClientHello {
-            client_shares: Vec::from_slice(&[
+        // One share for each offered group, in the order of `supported_groups` (RFC 8446,
+        // section 4.2.8). `TlsConfig` offers only groups that `makes_key_share` accepts, each
+        // once.
+        let mut client_shares = Vec::new();
+        for group in &self.config.named_groups {
+            let opaque: &[u8] = match group {
                 #[cfg(not(feature = "x25519"))]
-                KeyShareEntry {
-                    group: NamedGroup::Secp256r1,
-                    opaque: &public_key,
-                },
-                #[cfg(all(feature = "mlkem", not(feature = "x25519")))]
-                KeyShareEntry {
-                    group: NamedGroup::SecP256r1MLKEM768,
-                    opaque: &hybrid,
-                },
+                NamedGroup::Secp256r1 => &public_key,
+                #[cfg(all(
+                    not(feature = "x25519"),
+                    any(feature = "mlkem", feature = "mlkem-external")
+                ))]
+                NamedGroup::SecP256r1MLKEM768 => &hybrid,
                 #[cfg(feature = "x25519")]
-                KeyShareEntry {
-                    group: NamedGroup::X25519,
-                    opaque: &public_key,
-                },
-                #[cfg(all(feature = "mlkem", feature = "x25519"))]
-                KeyShareEntry {
-                    group: NamedGroup::X25519MLKEM768,
-                    opaque: &hybrid,
-                },
-            ])
-            .unwrap(),
-        })
-        .encode(buf)
+                NamedGroup::X25519 => &public_key,
+                #[cfg(all(feature = "x25519", any(feature = "mlkem", feature = "mlkem-external")))]
+                NamedGroup::X25519MLKEM768 => &hybrid,
+                _ => continue,
+            };
+            client_shares
+                .push(KeyShareEntry {
+                    group: *group,
+                    opaque,
+                })
+                .map_err(|_| TlsError::EncodeError)?;
+        }
+
+        ClientHelloExtension::KeyShare(KeyShareClientHello { client_shares }).encode(buf)
     }
 
     #[cfg_attr(
@@ -296,6 +331,34 @@ pub(crate) fn offers_alpn(config: &TlsConfig<'_>) -> bool {
     }
 }
 
+/// The encapsulation key of a fresh ML-KEM-768 key pair from `kem`, when `config` offers a hybrid
+/// group. The 64-byte seed comes from the registered RNG driver and is wiped once `kem` holds the
+/// decapsulation key.
+#[cfg(feature = "mlkem-external")]
+fn external_kem_keypair(
+    config: &TlsConfig<'_>,
+    kem: Option<&mut (dyn Kem768 + '_)>,
+) -> Result<Option<[u8; 1184]>, TlsError> {
+    if !config.named_groups.iter().copied().any(is_hybrid) {
+        return Ok(None);
+    }
+    let kem = kem.ok_or(TlsError::CryptoError)?;
+    let mut seed = Zeroizing::new([0; 64]);
+    rng_fill_bytes(seed.as_mut());
+    let mut encapsulation_key = [0; 1184];
+    kem.keypair(&seed, &mut encapsulation_key)?;
+    Ok(Some(encapsulation_key))
+}
+
+/// Whether `group` is a hybrid group, one with an ML-KEM-768 share.
+#[cfg(feature = "mlkem-external")]
+const fn is_hybrid(group: NamedGroup) -> bool {
+    matches!(
+        group,
+        NamedGroup::SecP256r1MLKEM768 | NamedGroup::X25519MLKEM768
+    )
+}
+
 /// Whether `name` is an IP address, which RFC 6066 section 3 keeps out of SNI. A DNS name has
 /// no `:`, and its last label is never all digits (RFC 3696, section 2), so this does not link
 /// an address parser. The verifier parses the name in full.
@@ -309,10 +372,21 @@ mod tests {
     use crate::config::Aes128GcmSha256;
     use crate::extensions::ExtensionType;
     use crate::extensions::extension_data::signature_algorithms::SignatureScheme;
+    #[cfg(not(feature = "x25519"))]
+    use crate::extensions::extension_data::supported_groups::NamedGroup;
+
+    /// The `ClientHello` that `config` produces, with the test ML-KEM under `mlkem-external`.
+    fn hello<'a>(config: &'a TlsConfig<'a>) -> Result<ClientHello<'a, Aes128GcmSha256>, TlsError> {
+        ClientHello::new(
+            config,
+            #[cfg(feature = "mlkem-external")]
+            Some(&mut crate::config::TestKem::default()),
+        )
+    }
 
     /// The extensions in the `ClientHello` that `config` produces, in order, as type and body.
     fn extensions(config: &TlsConfig) -> std::vec::Vec<(u16, std::vec::Vec<u8>)> {
-        let hello = ClientHello::<Aes128GcmSha256>::new(config).unwrap();
+        let hello = hello(config).unwrap();
         let mut bytes = [0; 4096];
         let mut buf = CryptoBuffer::wrap(&mut bytes);
         hello.encode(&mut buf).unwrap();
@@ -377,10 +451,80 @@ mod tests {
     fn client_hello_without_a_scheme_or_a_pre_shared_key_is_refused() {
         let mut config = TlsConfig::new();
         config.signature_schemes.clear();
+        assert!(matches!(hello(&config), Err(TlsError::MissingPsk)));
+    }
+
+    /// The bodies of the extensions of type `ty` in the `ClientHello` that `config` produces.
+    #[cfg(all(feature = "mlkem-external", not(feature = "x25519")))]
+    fn bodies(config: &TlsConfig, ty: ExtensionType) -> std::vec::Vec<std::vec::Vec<u8>> {
+        let mut bodies = std::vec::Vec::new();
+        for (found, body) in extensions(config) {
+            if found == ty as u16 {
+                bodies.push(body);
+            }
+        }
+        bodies
+    }
+
+    /// `[SecP256r1MLKEM768]` offers that group alone, with one 1,249-byte share: the uncompressed
+    /// P-256 point, then the external ML-KEM's encapsulation key.
+    #[test]
+    #[cfg(all(feature = "mlkem-external", not(feature = "x25519")))]
+    fn the_hybrid_group_alone_is_offered_with_one_share() {
+        let config = TlsConfig::new().with_named_groups(&[NamedGroup::SecP256r1MLKEM768]);
+        assert_eq!(
+            bodies(&config, ExtensionType::SupportedGroups),
+            [[0x00, 0x02, 0x11, 0xeb]]
+        );
+        let shares = bodies(&config, ExtensionType::KeyShare);
+        let [share] = shares.as_slice() else {
+            panic!("{} key_share extensions", shares.len());
+        };
+        // client_shares length, then one entry: the group, its length, the share.
+        assert_eq!(share[..6], [0x04, 0xe5, 0x11, 0xeb, 0x04, 0xe1]);
+        assert_eq!(share.len(), 6 + 1249);
+        assert_eq!(share[6], 0x04);
+        assert!(share[6 + 65..].iter().all(|byte| *byte == 0xa5));
+    }
+
+    #[test]
+    #[cfg(all(feature = "mlkem-external", not(feature = "x25519")))]
+    fn a_hybrid_group_without_an_external_kem_is_refused() {
+        let config = TlsConfig::new().with_named_groups(&[NamedGroup::SecP256r1MLKEM768]);
         assert!(matches!(
-            ClientHello::<Aes128GcmSha256>::new(&config),
-            Err(TlsError::MissingPsk)
+            ClientHello::<Aes128GcmSha256>::new(&config, None),
+            Err(TlsError::CryptoError)
         ));
+    }
+
+    /// Without a hybrid group the external ML-KEM is not asked for a key pair.
+    #[test]
+    #[cfg(all(feature = "mlkem-external", not(feature = "x25519")))]
+    fn a_classical_group_alone_needs_no_external_kem() {
+        let config = TlsConfig::new().with_named_groups(&[NamedGroup::Secp256r1]);
+        assert!(ClientHello::<Aes128GcmSha256>::new(&config, None).is_ok());
+    }
+
+    /// A list with a group this build makes no key share for, with a group twice, or with no
+    /// group offers no group, and its `ClientHello` is refused instead of offering the groups
+    /// the features enabled.
+    #[test]
+    #[cfg(not(feature = "x25519"))]
+    fn a_group_list_with_an_unusable_or_repeated_group_is_refused() {
+        let lists: [&[NamedGroup]; 4] = [
+            &[NamedGroup::Secp384r1],
+            &[NamedGroup::Secp384r1, NamedGroup::Secp256r1],
+            &[NamedGroup::Secp256r1, NamedGroup::Secp256r1],
+            &[],
+        ];
+        for groups in lists {
+            let config = TlsConfig::new().with_named_groups(groups);
+            assert!(config.named_groups.is_empty(), "{groups:?}");
+            assert!(
+                matches!(hello(&config), Err(TlsError::EncodeError)),
+                "{groups:?}"
+            );
+        }
     }
 
     /// Without `psk` the client offers no pre-shared key, so a server that selects one is

@@ -79,8 +79,12 @@ mod record;
 mod record_reader;
 mod write_buffer;
 
+#[cfg(all(feature = "mlkem", feature = "mlkem-external"))]
+compile_error!("the features `mlkem` and `mlkem-external` exclude each other");
+
 pub use embassy_crypto;
 pub use extensions::extension_data::signature_algorithms::SignatureScheme;
+pub use extensions::extension_data::supported_groups::NamedGroup;
 pub use handshake::certificate_verify::CertificateVerify;
 
 #[cfg(feature = "webpki")]

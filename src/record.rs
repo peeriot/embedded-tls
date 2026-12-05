@@ -2,6 +2,8 @@ use crate::TlsError;
 use crate::application_data::ApplicationData;
 use crate::buffer::CryptoBuffer;
 use crate::change_cipher_spec::ChangeCipherSpec;
+#[cfg(feature = "mlkem-external")]
+use crate::config::Kem768;
 use crate::config::{TlsCipherSuite, TlsConfig};
 use crate::content_types::ContentType;
 use crate::handshake::client_hello::ClientHello;
@@ -90,9 +92,16 @@ where
         }
     }
 
-    pub fn client_hello(config: &'config TlsConfig<'config>) -> Result<Self, TlsError> {
+    pub fn client_hello(
+        config: &'config TlsConfig<'config>,
+        #[cfg(feature = "mlkem-external")] kem: Option<&mut (dyn Kem768 + '_)>,
+    ) -> Result<Self, TlsError> {
         Ok(ClientRecord::Handshake(
-            ClientHandshake::ClientHello(ClientHello::new(config)?),
+            ClientHandshake::ClientHello(ClientHello::new(
+                config,
+                #[cfg(feature = "mlkem-external")]
+                kem,
+            )?),
             false,
         ))
     }

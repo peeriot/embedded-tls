@@ -26,7 +26,10 @@ use embassy_crypto::x25519::SecretKey;
 #[cfg(feature = "mlkem")]
 use ml_kem::{DecapsulationKey, MlKem768};
 
+#[cfg(feature = "mlkem-external")]
+use crate::config::Kem768;
 use crate::content_types::ContentType;
+use crate::extensions::extension_data::supported_groups::NamedGroup;
 use crate::parse_buffer::ParseBuffer;
 
 /// Decrypts a protected record and passes each message in it to `cb`. Every caller runs after
@@ -249,7 +252,14 @@ impl<'a> State {
     {
         match self {
             State::ClientHello => {
-                let (state, tx) = client_hello(key_schedule, context.config, tx_buf, handshake)?;
+                let (state, tx) = client_hello(
+                    key_schedule,
+                    context.config,
+                    tx_buf,
+                    handshake,
+                    #[cfg(feature = "mlkem-external")]
+                    context.kem(),
+                )?;
 
                 respond(tx, transport, key_schedule).await?;
 
@@ -260,7 +270,14 @@ impl<'a> State {
                     .read(transport, key_schedule.read_state())
                     .await?;
 
-                let result = process_server_hello(handshake, key_schedule, record);
+                let result = process_server_hello(
+                    handshake,
+                    key_schedule,
+                    record,
+                    &context.config.named_groups,
+                    #[cfg(feature = "mlkem-external")]
+                    context.kem(),
+                );
 
                 handle_processing_error(result, transport, key_schedule, tx_buf).await
             }
@@ -316,7 +333,14 @@ impl<'a> State {
     {
         match self {
             State::ClientHello => {
-                let (state, tx) = client_hello(key_schedule, context.config, tx_buf, handshake)?;
+                let (state, tx) = client_hello(
+                    key_schedule,
+                    context.config,
+                    tx_buf,
+                    handshake,
+                    #[cfg(feature = "mlkem-external")]
+                    context.kem(),
+                )?;
 
                 respond_blocking(tx, transport, key_schedule)?;
 
@@ -325,7 +349,14 @@ impl<'a> State {
             State::ServerHello => {
                 let record = record_reader.read_blocking(transport, key_schedule.read_state())?;
 
-                let result = process_server_hello(handshake, key_schedule, record);
+                let result = process_server_hello(
+                    handshake,
+                    key_schedule,
+                    record,
+                    &context.config.named_groups,
+                    #[cfg(feature = "mlkem-external")]
+                    context.kem(),
+                );
 
                 handle_processing_error_blocking(result, transport, key_schedule, tx_buf)
             }
@@ -457,6 +488,7 @@ fn client_hello<'r, CipherSuite>(
     config: &crate::config::TlsConfig,
     tx_buf: &'r mut WriteBuffer,
     handshake: &mut Handshake<CipherSuite>,
+    #[cfg(feature = "mlkem-external")] kem: Option<&mut (dyn Kem768 + '_)>,
 ) -> Result<(State, &'r [u8]), TlsError>
 where
     CipherSuite: TlsCipherSuite,
@@ -467,7 +499,11 @@ where
     handshake.offered_server_name = sni_host_name(config).is_some();
     handshake.offered_alpn = offers_alpn(config);
     let (write_key_schedule, read_key_schedule) = key_schedule.as_split();
-    let client_hello = ClientRecord::client_hello(config)?;
+    let client_hello = ClientRecord::client_hello(
+        config,
+        #[cfg(feature = "mlkem-external")]
+        kem,
+    )?;
     let slice = tx_buf.write_record(&client_hello, write_key_schedule, Some(read_key_schedule))?;
 
     if let ClientRecord::Handshake(ClientHandshake::ClientHello(client_hello), _) = client_hello {
@@ -480,10 +516,14 @@ where
     }
 }
 
+/// Takes the server's key share. A share for a group the client did not offer is refused (RFC
+/// 8446, section 4.2.8), and so is a `HelloRetryRequest`, which does not parse as a `ServerHello`.
 fn process_server_hello<CipherSuite>(
     handshake: &mut Handshake<CipherSuite>,
     key_schedule: &mut KeySchedule<CipherSuite>,
     record: ServerRecord<'_, CipherSuite>,
+    offered_groups: &[NamedGroup],
+    #[cfg(feature = "mlkem-external")] kem: Option<&mut (dyn Kem768 + '_)>,
 ) -> Result<State, TlsError>
 where
     CipherSuite: TlsCipherSuite,
@@ -495,11 +535,20 @@ where
                 let secret = handshake.secret.take().ok_or(TlsError::InvalidHandshake)?;
                 #[cfg(feature = "mlkem")]
                 let kem = handshake.kem.take().ok_or(TlsError::InvalidHandshake)?;
+                let group = server_hello
+                    .key_share()
+                    .ok_or(TlsError::InvalidKeyShare)?
+                    .group;
+                if !offered_groups.contains(&group) {
+                    return Err(TlsError::InvalidKeyShare);
+                }
                 let shared = server_hello
                     .calculate_shared_secret(
                         &secret,
                         #[cfg(feature = "mlkem")]
                         &kem,
+                        #[cfg(feature = "mlkem-external")]
+                        kem,
                     )
                     .ok_or(TlsError::InvalidKeyShare)?;
                 if let Some(selected) = server_hello.selected_psk_identity() {
@@ -938,6 +987,16 @@ mod tests {
 
     #[cfg(not(any(feature = "x25519", feature = "mlkem")))]
     fn process_hello(handshake: &mut Handshake<Suite>, bytes: &[u8]) -> Result<State, TlsError> {
+        process_hello_offering(handshake, bytes, &[NamedGroup::Secp256r1])
+    }
+
+    /// Processes the `ServerHello` `bytes` after a `ClientHello` that offered `offered_groups`.
+    #[cfg(not(any(feature = "x25519", feature = "mlkem")))]
+    fn process_hello_offering(
+        handshake: &mut Handshake<Suite>,
+        bytes: &[u8],
+        offered_groups: &[NamedGroup],
+    ) -> Result<State, TlsError> {
         handshake.secret = Some(SecretKey::generate().unwrap());
         let hello = ServerHello::parse(&mut ParseBuffer::new(bytes)).unwrap();
         let mut key_schedule = KeySchedule::new();
@@ -946,7 +1005,28 @@ mod tests {
             handshake,
             &mut key_schedule,
             ServerRecord::Handshake(ServerHandshake::ServerHello(hello)),
+            offered_groups,
+            #[cfg(feature = "mlkem-external")]
+            None,
         )
+    }
+
+    /// RFC 8446, section 4.2.8: the server's share must be for a group the client offered. A
+    /// P-256 share after a `ClientHello` that offered only the hybrid group is refused, although
+    /// the client could compute its secret.
+    #[test]
+    #[cfg(not(any(feature = "x25519", feature = "mlkem")))]
+    fn a_key_share_for_a_group_not_offered_is_refused() {
+        let mut handshake = Handshake::new();
+        let result = process_hello_offering(
+            &mut handshake,
+            &server_hello(None),
+            &[NamedGroup::SecP256r1MLKEM768],
+        );
+        assert!(
+            matches!(result, Err(TlsError::InvalidKeyShare)),
+            "{result:?}"
+        );
     }
 
     #[test]

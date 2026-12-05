@@ -14,6 +14,9 @@ pub const TLS_RECORD_OVERHEAD: usize = 128;
 /// The most signature schemes a [`TlsConfig`] offers in `signature_algorithms`.
 pub const MAX_SIGNATURE_SCHEMES: usize = 25;
 
+/// The most named groups a [`TlsConfig`] offers in `supported_groups`.
+pub const MAX_NAMED_GROUPS: usize = 13;
+
 /// Represents a TLS 1.3 cipher suite
 pub trait TlsCipherSuite {
     const CODE_POINT: u16;
@@ -134,7 +137,7 @@ pub struct TlsConfig<'a> {
     #[cfg(feature = "psk")]
     pub(crate) psk: Option<(&'a [u8], Vec<&'a [u8], 4>)>,
     pub(crate) signature_schemes: Vec<SignatureScheme, MAX_SIGNATURE_SCHEMES>,
-    pub(crate) named_groups: Vec<NamedGroup, 13>,
+    pub(crate) named_groups: Vec<NamedGroup, MAX_NAMED_GROUPS>,
     pub(crate) max_fragment_length: Option<MaxFragmentLength>,
 }
 
@@ -182,6 +185,59 @@ pub trait SigningKey {
     ///
     /// Returns the number of bytes written.
     fn sign(&self, message: &[u8], out: &mut [u8]) -> Result<usize, SigningError>;
+}
+
+/// ML-KEM-768 held outside this crate, for the hybrid groups `SecP256r1MLKEM768` and
+/// `X25519MLKEM768` (feature `mlkem-external`), set with [`TlsContext::with_kem`].
+///
+/// The client calls [`Kem768::keypair`] once per `ClientHello` that offers a hybrid group, with a
+/// fresh seed from the registered RNG driver, and [`Kem768::decapsulate`] at most once, for the
+/// server's hybrid share. The implementation keeps the decapsulation key in between and wipes it.
+#[cfg(feature = "mlkem-external")]
+pub trait Kem768 {
+    /// ML-KEM.KeyGen_internal(d, z) (FIPS 203 Algorithm 16) from `seed` = d ‖ z: writes the
+    /// encapsulation key to `ek` and keeps the decapsulation key, in place of an earlier one.
+    fn keypair(&mut self, seed: &[u8; 64], ek: &mut [u8; 1184]) -> Result<(), KemError>;
+
+    /// ML-KEM.Decaps (FIPS 203 Algorithm 21) of `ciphertext` under the kept decapsulation key:
+    /// writes the shared secret to `secret`. The key serves one decapsulation.
+    fn decapsulate(
+        &mut self,
+        ciphertext: &[u8; 1088],
+        secret: &mut [u8; 32],
+    ) -> Result<(), KemError>;
+}
+
+/// Error returned by a [`Kem768`] implementation: no decapsulation key is kept, or the key
+/// failed its check. The handshake ends with [`TlsError::CryptoError`].
+#[cfg(feature = "mlkem-external")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct KemError;
+
+#[cfg(feature = "mlkem-external")]
+impl From<KemError> for TlsError {
+    fn from(_: KemError) -> Self {
+        TlsError::CryptoError
+    }
+}
+
+/// A [`Kem768`] borrowed for one connection.
+#[cfg(feature = "mlkem-external")]
+pub(crate) struct ExternalKem<'a>(&'a mut (dyn Kem768 + 'a));
+
+#[cfg(feature = "mlkem-external")]
+impl core::fmt::Debug for ExternalKem<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Kem768")
+    }
+}
+
+#[cfg(all(feature = "mlkem-external", feature = "defmt"))]
+impl defmt::Format for ExternalKem<'_> {
+    fn format(&self, f: defmt::Formatter<'_>) {
+        defmt::write!(f, "Kem768");
+    }
 }
 
 /// Error returned by a [`SigningKey`] implementation.
@@ -354,6 +410,8 @@ pub struct TlsContext<'a, Verifier> {
     pub(crate) verifier: Verifier,
     pub(crate) client_cert: Option<Certificate<&'a [u8]>>,
     pub(crate) private_key: Option<&'a PrivateKey>,
+    #[cfg(feature = "mlkem-external")]
+    pub(crate) kem: Option<ExternalKem<'a>>,
 }
 
 impl<'a, Verifier> TlsContext<'a, Verifier> {
@@ -369,6 +427,8 @@ impl<'a, Verifier> TlsContext<'a, Verifier> {
             verifier,
             client_cert: None,
             private_key: None,
+            #[cfg(feature = "mlkem-external")]
+            kem: None,
         }
     }
 
@@ -378,6 +438,25 @@ impl<'a, Verifier> TlsContext<'a, Verifier> {
         self.client_cert = Some(cert);
         self.private_key = Some(key);
         self
+    }
+
+    /// Generate and decapsulate the hybrid groups' ML-KEM-768 keys with `kem`. A configuration
+    /// that offers a hybrid group ([`TlsConfig::with_named_groups`]) needs one: without it the
+    /// `ClientHello` is refused with [`TlsError::CryptoError`].
+    #[cfg(feature = "mlkem-external")]
+    #[must_use]
+    pub fn with_kem(mut self, kem: &'a mut dyn Kem768) -> Self {
+        self.kem = Some(ExternalKem(kem));
+        self
+    }
+
+    /// The external ML-KEM-768, `None` without one.
+    #[cfg(feature = "mlkem-external")]
+    pub(crate) fn kem(&mut self) -> Option<&mut (dyn Kem768 + 'a)> {
+        match &mut self.kem {
+            Some(kem) => Some(&mut *kem.0),
+            None => None,
+        }
     }
 }
 
@@ -422,6 +501,8 @@ impl<'a> TlsConfig<'a> {
         #[cfg(feature = "ed25519")]
         unwrap!(config.signature_schemes.push(SignatureScheme::Ed25519).ok());
 
+        // The hybrid groups of `mlkem-external` need a `Kem768` in the context: a configuration
+        // offers them only through `with_named_groups`.
         #[cfg(not(feature = "x25519"))]
         unwrap!(config.named_groups.push(NamedGroup::Secp256r1));
         #[cfg(all(not(feature = "x25519"), feature = "mlkem"))]
@@ -480,6 +561,30 @@ impl<'a> TlsConfig<'a> {
     pub fn with_signature_schemes(mut self, schemes: &[SignatureScheme]) -> Self {
         if let Ok(schemes) = Vec::from_slice(schemes) {
             self.signature_schemes = schemes;
+        }
+        self
+    }
+
+    /// Offers exactly `groups`, in this order, in `supported_groups`, with one key share each, in
+    /// place of the groups the features enabled.
+    ///
+    /// A list that is empty, names a group this build makes no key share for (see
+    /// [`makes_key_share`]), names a group twice (RFC 8446, section 4.2.8) or holds more than
+    /// [`MAX_NAMED_GROUPS`] offers no group, and its `ClientHello` is refused with
+    /// [`TlsError::EncodeError`]: the client never falls back to the groups the features enabled.
+    /// A server that selects another group is refused with [`TlsError::InvalidKeyShare`], and
+    /// one that asks for another group with a `HelloRetryRequest` is refused too: the client
+    /// sends one `ClientHello`.
+    pub fn with_named_groups(mut self, groups: &[NamedGroup]) -> Self {
+        self.named_groups.clear();
+        for group in groups {
+            if !makes_key_share(*group)
+                || self.named_groups.contains(group)
+                || self.named_groups.push(*group).is_err()
+            {
+                self.named_groups.clear();
+                break;
+            }
         }
         self
     }
@@ -554,6 +659,53 @@ impl<'a> TlsConfig<'a> {
             .map(|(psk, identities)| (*psk, identities.len()));
         #[cfg(not(feature = "psk"))]
         None
+    }
+}
+
+/// A made-up ML-KEM-768 for the tests: its encapsulation key is 0xa5 bytes, and its shared
+/// secret is the seed's first byte XOR the ciphertext's first byte, once per key pair.
+#[cfg(all(test, feature = "mlkem-external"))]
+#[derive(Default)]
+pub(crate) struct TestKem {
+    key: Option<u8>,
+}
+
+#[cfg(all(test, feature = "mlkem-external"))]
+impl Kem768 for TestKem {
+    fn keypair(&mut self, seed: &[u8; 64], ek: &mut [u8; 1184]) -> Result<(), KemError> {
+        ek.fill(0xa5);
+        self.key = Some(seed[0]);
+        Ok(())
+    }
+
+    fn decapsulate(
+        &mut self,
+        ciphertext: &[u8; 1088],
+        secret: &mut [u8; 32],
+    ) -> Result<(), KemError> {
+        let key = self.key.take().ok_or(KemError)?;
+        secret.fill(key ^ ciphertext[0]);
+        Ok(())
+    }
+}
+
+/// Whether this build makes a key share for `group`: P-256 without `x25519`, X25519 with it, and
+/// with `mlkem` or `mlkem-external` the hybrid group over that curve.
+#[must_use]
+pub const fn makes_key_share(group: NamedGroup) -> bool {
+    match group {
+        #[cfg(not(feature = "x25519"))]
+        NamedGroup::Secp256r1 => true,
+        #[cfg(all(
+            not(feature = "x25519"),
+            any(feature = "mlkem", feature = "mlkem-external")
+        ))]
+        NamedGroup::SecP256r1MLKEM768 => true,
+        #[cfg(feature = "x25519")]
+        NamedGroup::X25519 => true,
+        #[cfg(all(feature = "x25519", any(feature = "mlkem", feature = "mlkem-external")))]
+        NamedGroup::X25519MLKEM768 => true,
+        _ => false,
     }
 }
 

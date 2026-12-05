@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+- Added `TlsConfig::with_named_groups`, which offers exactly the given groups, each with one key share, in place of the groups the features enable. A list that is empty, repeats a group, names a group the build makes no key share for or is too long offers no group, and its `ClientHello` is refused with `EncodeError`. A server key share for a group the client did not offer is now refused with `InvalidKeyShare` (RFC 8446 section 4.2.8), also where the client could compute its secret.
+- The shared secret of the key exchange is wiped once the key schedule has taken it.
+- Added the `mlkem-external` feature: the hybrid groups' ML-KEM-768 runs in a `Kem768` implementation outside the crate, set with `TlsContext::with_kem`, in place of `mlkem`'s RustCrypto ML-KEM. The client draws the 64-byte key generation seed from the RNG driver and wipes it; the implementation keeps and wipes the decapsulation key. Only a configuration that offers a hybrid group through `with_named_groups` generates a key, and it needs a `Kem768`. `mlkem` and `mlkem-external` exclude each other.
 - Added `TlsConnection::export_keying_material` behind the `exporter` feature, the TLS 1.3 exporter (RFC 8446 section 7.5), asynch only, for protocols that derive keys from the session such as NTS (RFC 8915).
 - Update rsa dependency to 0.10.0
 - Fix the client accepting a server `Finished` without server authentication (#215). The client now requires a verified `Certificate` and `CertificateVerify`, in that order, or a pre-shared key it offered.

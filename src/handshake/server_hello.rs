@@ -5,6 +5,10 @@ use embassy_crypto::x25519::{PublicKey, SecretKey};
 use heapless::Vec;
 #[cfg(feature = "mlkem")]
 use ml_kem::{Decapsulate, DecapsulationKey, MlKem768};
+use zeroize::Zeroizing;
+
+#[cfg(feature = "mlkem-external")]
+use crate::config::Kem768;
 
 use crate::cipher_suites::CipherSuite;
 use crate::extensions::extension_data::key_share::KeyShareEntry;
@@ -70,12 +74,14 @@ impl<'a> ServerHello<'a> {
         })
     }
 
-    /// The ECDH shared secret between our ephemeral key and the server's key share.
+    /// The shared secret between our ephemeral keys and the server's key share: the ECDH secret,
+    /// and for a hybrid group the ML-KEM-768 secret with it. It is wiped when dropped.
     pub fn calculate_shared_secret(
         &self,
         secret: &SecretKey,
         #[cfg(feature = "mlkem")] kem: &DecapsulationKey<MlKem768>,
-    ) -> Option<Vec<u8, 64>> {
+        #[cfg(feature = "mlkem-external")] kem: Option<&mut (dyn Kem768 + '_)>,
+    ) -> Option<Zeroizing<Vec<u8, 64>>> {
         let server_key_share = self.key_share()?;
         match server_key_share.group {
             #[cfg(not(feature = "x25519"))]
@@ -83,19 +89,22 @@ impl<'a> ServerHello<'a> {
                 let server_public_key =
                     PublicKey::from_sec1(server_key_share.opaque.try_into().ok()?).ok()?;
                 let shared = secret.diffie_hellman(&server_public_key).ok()?;
-                Vec::from_slice(shared.as_bytes()).ok()
+                Vec::from_slice(shared.as_bytes()).ok().map(Zeroizing::new)
             }
-            #[cfg(all(not(feature = "x25519"), feature = "mlkem"))]
+            #[cfg(all(
+                not(feature = "x25519"),
+                any(feature = "mlkem", feature = "mlkem-external")
+            ))]
             NamedGroup::SecP256r1MLKEM768 => {
                 // The uncompressed P-256 share, then the ML-KEM-768 ciphertext. A share of
                 // another length is refused instead of panicking.
                 let (ecdh_share, kem_ciphertext) = server_key_share.opaque.split_at_checked(65)?;
                 let server_public_key = PublicKey::from_sec1(ecdh_share.try_into().ok()?).ok()?;
                 let pubkey_secret = secret.diffie_hellman(&server_public_key).ok()?;
-                let decap_secret = kem.decapsulate_slice(kem_ciphertext).ok()?;
-                let mut hybrid = Vec::new();
+                let decap_secret = decapsulate(kem, kem_ciphertext)?;
+                let mut hybrid = Zeroizing::new(Vec::new());
                 hybrid.extend_from_slice(pubkey_secret.as_bytes()).ok()?; // 32 bytes X coordinate
-                hybrid.extend_from_slice(&decap_secret).ok()?;
+                hybrid.extend_from_slice(&decap_secret[..]).ok()?;
                 Some(hybrid)
             }
             #[cfg(feature = "x25519")]
@@ -103,9 +112,9 @@ impl<'a> ServerHello<'a> {
                 let server_public_key =
                     PublicKey::from_bytes(server_key_share.opaque.try_into().ok()?);
                 let shared = secret.diffie_hellman(&server_public_key).ok()?;
-                Vec::from_slice(shared.as_bytes()).ok()
+                Vec::from_slice(shared.as_bytes()).ok().map(Zeroizing::new)
             }
-            #[cfg(all(feature = "x25519", feature = "mlkem"))]
+            #[cfg(all(feature = "x25519", any(feature = "mlkem", feature = "mlkem-external")))]
             NamedGroup::X25519MLKEM768 => {
                 // The ML-KEM-768 ciphertext, then the X25519 share. A share of another length
                 // is refused instead of panicking.
@@ -113,9 +122,9 @@ impl<'a> ServerHello<'a> {
                     server_key_share.opaque.split_at_checked(1088)?;
                 let server_public_key = PublicKey::from_bytes(ecdh_share.try_into().ok()?);
                 let pubkey_secret = secret.diffie_hellman(&server_public_key).ok()?;
-                let decap_secret = kem.decapsulate_slice(kem_ciphertext).ok()?;
-                let mut hybrid = Vec::new();
-                hybrid.extend_from_slice(&decap_secret).ok()?;
+                let decap_secret = decapsulate(kem, kem_ciphertext)?;
+                let mut hybrid = Zeroizing::new(Vec::new());
+                hybrid.extend_from_slice(&decap_secret[..]).ok()?;
                 hybrid.extend_from_slice(pubkey_secret.as_bytes()).ok()?;
                 Some(hybrid)
             }
@@ -127,9 +136,31 @@ impl<'a> ServerHello<'a> {
     }
 }
 
-#[cfg(all(test, feature = "mlkem"))]
+/// The ML-KEM-768 shared secret of `ciphertext` under the client's key.
+#[cfg(feature = "mlkem")]
+fn decapsulate(kem: &DecapsulationKey<MlKem768>, ciphertext: &[u8]) -> Option<ml_kem::SharedKey> {
+    kem.decapsulate_slice(ciphertext).ok()
+}
+
+/// The ML-KEM-768 shared secret of `ciphertext` under the external key; `None` for a ciphertext
+/// of another length or without an external key.
+#[cfg(feature = "mlkem-external")]
+fn decapsulate(
+    kem: Option<&mut (dyn Kem768 + '_)>,
+    ciphertext: &[u8],
+) -> Option<Zeroizing<[u8; 32]>> {
+    let ciphertext = ciphertext.try_into().ok()?;
+    let mut secret = Zeroizing::new([0; 32]);
+    kem?.decapsulate(ciphertext, &mut secret).ok()?;
+    Some(secret)
+}
+
+#[cfg(all(test, any(feature = "mlkem", feature = "mlkem-external")))]
 mod tests {
     use super::*;
+    #[cfg(feature = "mlkem-external")]
+    use crate::config::TestKem;
+    #[cfg(feature = "mlkem")]
     use ml_kem::FromSeed;
 
     /// A `ServerHello` whose `key_share` extension carries `group` and `share`.
@@ -175,12 +206,34 @@ mod tests {
 
     /// The shared secret of a fresh client key and a fixed ML-KEM key with a server that sends
     /// `share` for `group`.
-    fn shared_secret(group: NamedGroup, share: &[u8]) -> Option<Vec<u8, 64>> {
+    #[cfg(feature = "mlkem")]
+    fn shared_secret(group: NamedGroup, share: &[u8]) -> Option<Zeroizing<Vec<u8, 64>>> {
         let bytes = server_hello_bytes(group, share);
         let hello = ServerHello::parse(&mut ParseBuffer::new(&bytes)).unwrap();
         let secret = SecretKey::generate().unwrap();
         let kem = MlKem768::from_seed(&[7; 64].into()).0;
         hello.calculate_shared_secret(&secret, &kem)
+    }
+
+    #[cfg(feature = "mlkem-external")]
+    fn shared_secret(group: NamedGroup, share: &[u8]) -> Option<Zeroizing<Vec<u8, 64>>> {
+        let bytes = server_hello_bytes(group, share);
+        let hello = ServerHello::parse(&mut ParseBuffer::new(&bytes)).unwrap();
+        let secret = SecretKey::generate().unwrap();
+        let mut kem = TestKem::default();
+        kem.keypair(&[7; 64], &mut [0; 1184]).unwrap();
+        hello.calculate_shared_secret(&secret, Some(&mut kem))
+    }
+
+    /// Without the external ML-KEM a hybrid share is refused.
+    #[test]
+    #[cfg(feature = "mlkem-external")]
+    fn a_hybrid_share_without_an_external_kem_is_refused() {
+        let (group, share) = hybrid_share(1088);
+        let bytes = server_hello_bytes(group, &share);
+        let hello = ServerHello::parse(&mut ParseBuffer::new(&bytes)).unwrap();
+        let secret = SecretKey::generate().unwrap();
+        assert!(hello.calculate_shared_secret(&secret, None).is_none());
     }
 
     /// ML-KEM rejects implicitly, so a made-up ciphertext of the right length yields a secret.
@@ -198,11 +251,53 @@ mod tests {
         }
     }
 
+    /// The secret is the ECDH secret, then the ML-KEM secret (draft-ietf-tls-ecdhe-mlkem).
+    #[test]
+    #[cfg(all(feature = "mlkem-external", not(feature = "x25519")))]
+    fn the_hybrid_secret_ends_with_the_ml_kem_secret() {
+        let (group, mut share) = hybrid_share(1088);
+        share[65] = 0x0f;
+        let secret = shared_secret(group, &share).unwrap();
+        assert!(secret[32..].iter().all(|byte| *byte == 7 ^ 0x0f));
+    }
+
     #[test]
     fn a_hybrid_share_shorter_than_its_ecdh_part_is_refused() {
         let (group, _) = hybrid_share(0);
         for len in [0, 1, 31, 64] {
             assert!(shared_secret(group, &std::vec![4; len]).is_none(), "{len}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod hello_retry_request_tests {
+    use super::*;
+
+    /// A `HelloRetryRequest` (RFC 8446, section 4.1.4): a `ServerHello` with the special random
+    /// whose `key_share` extension holds only the selected group. The client sends one
+    /// `ClientHello` and does not answer one: it fails to parse, without a panic.
+    #[test]
+    fn a_hello_retry_request_is_refused() {
+        const HRR_RANDOM: [u8; 32] = [
+            0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65,
+            0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2,
+            0xc8, 0xa8, 0x33, 0x9c,
+        ];
+        for group in [0x0017_u16, 0x11eb] {
+            let mut hello = std::vec![0x03, 0x03];
+            hello.extend_from_slice(&HRR_RANDOM);
+            hello.extend_from_slice(&[0x00, 0x13, 0x01, 0x00]);
+            // supported_versions TLS 1.3, then key_share with the selected group alone.
+            let mut extensions =
+                std::vec![0x00, 0x2b, 0x00, 0x02, 0x03, 0x04, 0x00, 0x33, 0x00, 0x02,];
+            extensions.extend_from_slice(&group.to_be_bytes());
+            hello.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+            hello.extend_from_slice(&extensions);
+            assert!(
+                ServerHello::parse(&mut ParseBuffer::new(&hello)).is_err(),
+                "{group:#06x}"
+            );
         }
     }
 }
