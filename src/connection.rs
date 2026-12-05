@@ -1,5 +1,7 @@
 use crate::config::{Certificate, PrivateKey, TlsCipherSuite, TlsContext};
 use crate::crypto::{TAG_LEN, TlsAead, TlsHash, certificate_verify_message};
+use crate::handshake::client_hello::{offers_alpn, sni_host_name};
+use crate::handshake::encrypted_extensions::EncryptedExtensions;
 use crate::handshake::{ClientHandshake, ServerHandshake};
 use crate::key_schedule::{KeySchedule, ReadKeySchedule, WriteKeySchedule};
 use crate::record::{ClientRecord, ServerRecord};
@@ -157,6 +159,10 @@ where
     kem: Option<DecapsulationKey<MlKem768>>,
     /// The number of pre-shared key identities the `ClientHello` offered.
     psk_identities: usize,
+    /// The `ClientHello` sent `server_name`.
+    offered_server_name: bool,
+    /// The `ClientHello` offered ALPN protocols.
+    offered_alpn: bool,
     server_auth: ServerAuth,
 }
 
@@ -172,8 +178,30 @@ where
             #[cfg(feature = "mlkem")]
             kem: None,
             psk_identities: 0,
+            offered_server_name: false,
+            offered_alpn: false,
             server_auth: ServerAuth::None,
         }
+    }
+
+    /// RFC 8446, section 4.2: "Implementations MUST NOT send extension responses if the remote
+    /// endpoint did not send the corresponding extension requests [..]. Upon receiving such an
+    /// extension, an endpoint MUST abort the handshake with an `"unsupported_extension"` alert."
+    /// This covers `server_name` (RFC 6066, section 3) and ALPN (RFC 7301, section 3.1).
+    fn check_encrypted_extensions(
+        &self,
+        extensions: &EncryptedExtensions<'_>,
+    ) -> Result<(), TlsError> {
+        let unsolicited = (extensions.server_name && !self.offered_server_name)
+            || (extensions.alpn && !self.offered_alpn);
+        if unsolicited {
+            warn!("EncryptedExtensions refused: an extension response the client did not offer");
+            return Err(TlsError::AbortHandshake(
+                AlertLevel::Fatal,
+                AlertDescription::UnsupportedExtension,
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -436,6 +464,8 @@ where
     let psk = config.offered_psk();
     key_schedule.initialize_early_secret(psk.map(|p| p.0))?;
     handshake.psk_identities = psk.map_or(0, |p| p.1);
+    handshake.offered_server_name = sni_host_name(config).is_some();
+    handshake.offered_alpn = offers_alpn(config);
     let (write_key_schedule, read_key_schedule) = key_schedule.as_split();
     let client_hello = ClientRecord::client_hello(config)?;
     let slice = tx_buf.write_record(&client_hello, write_key_schedule, Some(read_key_schedule))?;
@@ -508,7 +538,9 @@ where
         match record {
             ServerRecord::Handshake(server_handshake) => {
                 match server_handshake {
-                    ServerHandshake::EncryptedExtensions(_) => {}
+                    ServerHandshake::EncryptedExtensions(extensions) => {
+                        handshake.check_encrypted_extensions(&extensions)?;
+                    }
                     ServerHandshake::Certificate(certificate) => {
                         if handshake.server_auth != ServerAuth::None {
                             return Err(TlsError::InvalidHandshake);
@@ -1077,8 +1109,7 @@ mod tests {
 
     /// RFC 8446, Section 4.2: an extension response the client did not ask for aborts the
     /// handshake. Without `alpn` the client offers no ALPN, so one in `EncryptedExtensions`, here
-    /// selecting `h2`, is refused with the extension group's illegal_parameter (the RFC names
-    /// unsupported_extension).
+    /// selecting `h2`, is refused with unsupported_extension.
     #[test]
     #[cfg(not(feature = "alpn"))]
     fn an_unsolicited_alpn_aborts_the_handshake() {
@@ -1091,11 +1122,42 @@ mod tests {
                 result,
                 Err(TlsError::AbortHandshake(
                     AlertLevel::Fatal,
-                    AlertDescription::IllegalParameter
+                    AlertDescription::UnsupportedExtension
                 ))
             ),
             "{result:?}"
         );
+    }
+
+    /// RFC 8446, Section 4.2, with RFC 6066, Section 3: a `server_name` acknowledgement when the
+    /// client sent no `server_name` is unsolicited and aborts with `unsupported_extension`.
+    #[test]
+    fn an_unsolicited_server_name_aborts_the_handshake() {
+        let server_name = crate::extensions::ExtensionType::ServerName as u16;
+        let (mut handshake, mut key_schedule) = after_server_hello();
+        let message = encrypted_extensions(&[(server_name, &[])]);
+        let result = verify(&mut handshake, &mut key_schedule, &message);
+        assert!(
+            matches!(
+                result,
+                Err(TlsError::AbortHandshake(
+                    AlertLevel::Fatal,
+                    AlertDescription::UnsupportedExtension
+                ))
+            ),
+            "{result:?}"
+        );
+    }
+
+    /// The `server_name` acknowledgement is accepted when the client sent `server_name`.
+    #[test]
+    fn a_requested_server_name_acknowledgement_is_accepted() {
+        let server_name = crate::extensions::ExtensionType::ServerName as u16;
+        let (mut handshake, mut key_schedule) = after_server_hello();
+        handshake.offered_server_name = true;
+        let message = encrypted_extensions(&[(server_name, &[])]);
+        let result = verify(&mut handshake, &mut key_schedule, &message);
+        assert!(matches!(result, Ok(State::ServerVerify)), "{result:?}");
     }
 
     /// A verifier that must not be consulted.

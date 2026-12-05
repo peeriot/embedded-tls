@@ -66,11 +66,12 @@ extension_group! {
         SupportedGroups(SupportedGroups<13>),
         UseSrtp(Unimplemented<'a>),
         Heartbeat(Unimplemented<'a>),
-        // Without `alpn` the client offers none, so an ALPN from the server is unsolicited and
-        // falls through to the refusal, illegal_parameter. RFC 8446, section 4.2, names
-        // unsupported_extension for an unsolicited response; both abort the handshake.
         #[cfg(feature = "alpn")]
         ApplicationLayerProtocolNegotiation(AlpnProtocolNameList<'a>),
+        // Without `alpn` the client offers none. Kept unparsed so that the handshake refuses it
+        // as unsolicited with unsupported_extension (RFC 8446, section 4.2), not illegal_parameter.
+        #[cfg(not(feature = "alpn"))]
+        ApplicationLayerProtocolNegotiation(Unimplemented<'a>),
         ClientCertificateType(Unimplemented<'a>),
         ServerCertificateType(Unimplemented<'a>),
         EarlyData(Unimplemented<'a>)

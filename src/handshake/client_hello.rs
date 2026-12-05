@@ -133,9 +133,7 @@ where
 
             self.encode_key_share(buf)?;
 
-            // The verifier still checks an IP address against the certificate.
-            let host_name = self.config.server_name.filter(|name| !is_ip_address(name));
-            if let Some(server_name) = host_name {
+            if let Some(server_name) = sni_host_name(self.config) {
                 ClientHelloExtension::ServerName(ServerNameList::single(server_name))
                     .encode(buf)?;
             }
@@ -275,6 +273,26 @@ where
 
         transcript.update(enc_buf);
         Ok(())
+    }
+}
+
+/// The host name the `ClientHello` sends as `server_name`, if any. An IP address is not sent (RFC
+/// 6066, section 3); the verifier still checks it against the certificate.
+pub(crate) fn sni_host_name<'a>(config: &TlsConfig<'a>) -> Option<&'a str> {
+    match config.server_name {
+        Some(name) if !is_ip_address(name) => Some(name),
+        _ => None,
+    }
+}
+
+/// Whether the `ClientHello` offers ALPN protocols. Without `alpn` it never does.
+pub(crate) fn offers_alpn(config: &TlsConfig<'_>) -> bool {
+    #[cfg(feature = "alpn")]
+    return config.alpn_protocols.is_some();
+    #[cfg(not(feature = "alpn"))]
+    {
+        let _ = config;
+        false
     }
 }
 
