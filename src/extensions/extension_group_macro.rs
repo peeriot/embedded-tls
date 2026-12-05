@@ -1,19 +1,19 @@
 macro_rules! extension_group {
     (pub enum $name:ident$(<$lt:lifetime>)? {
-        $($extension:ident($extension_data:ty)),+
+        $($(#[$attr:meta])* $extension:ident($extension_data:ty)),+
     }) => {
         #[derive(Debug, Clone)]
         #[cfg_attr(feature = "defmt", derive(defmt::Format))]
         #[allow(dead_code)] // extension_data may not be used
         pub enum $name$(<$lt>)? {
-            $($extension($extension_data)),+
+            $($(#[$attr])* $extension($extension_data)),+
         }
 
         #[allow(dead_code)] // not all methods are used
         impl$(<$lt>)? $name$(<$lt>)? {
             pub fn extension_type(&self) -> crate::extensions::ExtensionType {
                 match self {
-                    $(Self::$extension(_) => crate::extensions::ExtensionType::$extension),+
+                    $($(#[$attr])* Self::$extension(_) => crate::extensions::ExtensionType::$extension),+
                 }
             }
 
@@ -21,7 +21,7 @@ macro_rules! extension_group {
                 self.extension_type().encode(buf)?;
 
                 buf.with_u16_length(|buf| match self {
-                    $(Self::$extension(ext_data) => ext_data.encode(buf)),+
+                    $($(#[$attr])* Self::$extension(ext_data) => ext_data.encode(buf)),+
                 })
             }
 
@@ -43,7 +43,7 @@ macro_rules! extension_group {
                 trace!("Extension data length: {}", data_len);
 
                 match ext_type {
-                    $(crate::extensions::ExtensionType::$extension => Ok(Self::$extension(<$extension_data>::parse(&mut ext_data).map_err(|err| {
+                    $($(#[$attr])* crate::extensions::ExtensionType::$extension => Ok(Self::$extension(<$extension_data>::parse(&mut ext_data).map_err(|err| {
                         warn!("Failed to parse extension data: {:?}", err);
                         crate::TlsError::DecodeError
                     })?)),)+
