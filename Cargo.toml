@@ -12,7 +12,7 @@ keywords = ["embedded", "async", "tls", "no_std", "network"]
 exclude = [".github", ".cargo"]
 
 [package.metadata.docs.rs]
-features = ["webpki", "rustpki", "rsa", "ed25519", "p256", "p256-key", "p384", "x25519", "mlkem", "exporter"]
+features = ["webpki", "rustpki", "rsa", "ed25519", "p256", "p256-key", "psk", "p384", "x25519", "mlkem", "exporter"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
@@ -47,7 +47,7 @@ pem-parser = "0.1.1"
 openssl = "0.10.44"
 
 [features]
-default = ["std", "log", "tokio", "p256", "p256-key"]
+default = ["std", "log", "tokio", "p256", "p256-key", "psk"]
 defmt = ["dep:defmt", "embedded-io/defmt", "heapless/defmt", "embassy-crypto/defmt"]
 std = ["embedded-io/std", "embedded-io-async/std"]
 tokio = ["embedded-io-adapters/tokio-1"]
@@ -59,6 +59,9 @@ p256 = []
 # `PrivateKey::EcdsaP256`: a raw P-256 key that this crate signs with. A client that signs
 # through `PrivateKey::External` leaves it off.
 p256-key = ["p256"]
+# `TlsConfig::with_psk`: the client offers a pre-shared key. Without it a server that selects one
+# is refused.
+psk = []
 p384 = []
 x25519 = []
 mlkem = ["dep:dhkem", "dep:ml-kem"]

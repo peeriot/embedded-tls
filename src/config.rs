@@ -130,6 +130,7 @@ where
 pub struct TlsConfig<'a> {
     pub(crate) server_name: Option<&'a str>,
     pub(crate) alpn_protocols: Option<&'a [&'a [u8]]>,
+    #[cfg(feature = "psk")]
     pub(crate) psk: Option<(&'a [u8], Vec<&'a [u8], 4>)>,
     pub(crate) signature_schemes: Vec<SignatureScheme, MAX_SIGNATURE_SCHEMES>,
     pub(crate) named_groups: Vec<NamedGroup, 13>,
@@ -391,6 +392,7 @@ impl<'a> TlsConfig<'a> {
             signature_schemes: Vec::new(),
             named_groups: Vec::new(),
             max_fragment_length: None,
+            #[cfg(feature = "psk")]
             psk: None,
             server_name: None,
             alpn_protocols: None,
@@ -532,10 +534,23 @@ impl<'a> TlsConfig<'a> {
     ///
     /// A build without a signature feature needs one, because the server cannot authenticate
     /// itself with a certificate.
+    #[cfg(feature = "psk")]
     pub fn with_psk(mut self, psk: &'a [u8], identities: &[&'a [u8]]) -> Self {
         // TODO: Remove potential panic
         self.psk = Some((psk, unwrap!(Vec::from_slice(identities).ok())));
         self
+    }
+
+    /// The offered pre-shared key and its number of identities, `None` without one.
+    #[cfg_attr(not(feature = "psk"), allow(clippy::unused_self))]
+    pub(crate) fn offered_psk(&self) -> Option<(&'a [u8], usize)> {
+        #[cfg(feature = "psk")]
+        return self
+            .psk
+            .as_ref()
+            .map(|(psk, identities)| (*psk, identities.len()));
+        #[cfg(not(feature = "psk"))]
+        None
     }
 }
 

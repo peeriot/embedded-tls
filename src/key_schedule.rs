@@ -1,4 +1,5 @@
 use crate::crypto::{ByteArray, Hkdf, NONCE_LEN, TlsAead, TlsHash, TlsHmac};
+#[cfg(feature = "psk")]
 use crate::handshake::binder::PskBinder;
 use crate::handshake::finished::Finished;
 use crate::{TlsError, config::TlsCipherSuite};
@@ -234,6 +235,7 @@ where
             shared: SharedState::new(),
             client_state: WriteKeySchedule {
                 state: KeyScheduleState::new(),
+                #[cfg(feature = "psk")]
                 binder_key: Secret::Uninitialized,
             },
             server_state: ReadKeySchedule {
@@ -305,12 +307,15 @@ where
         let zero = HashOutput::<CipherSuite>::zeroed();
         self.shared.initialize(psk.unwrap_or(zero.as_ref()));
 
-        let binder_key = self
-            .shared
-            .derive_secret(b"ext binder", ContextType::empty_hash())?;
-        self.client_state
-            .binder_key
-            .replace(Hkdf::<CipherSuite::Hash>::from_prk(binder_key.as_ref())?);
+        #[cfg(feature = "psk")]
+        {
+            let binder_key = self
+                .shared
+                .derive_secret(b"ext binder", ContextType::empty_hash())?;
+            self.client_state
+                .binder_key
+                .replace(Hkdf::<CipherSuite::Hash>::from_prk(binder_key.as_ref())?);
+        }
         self.shared.derived()
     }
 
@@ -388,6 +393,7 @@ where
     CipherSuite: TlsCipherSuite,
 {
     state: KeyScheduleState<CipherSuite>,
+    #[cfg(feature = "psk")]
     binder_key: Secret<CipherSuite>,
 }
 impl<CipherSuite> WriteKeySchedule<CipherSuite>
@@ -406,6 +412,7 @@ where
         self.state.get_nonce()
     }
 
+    #[cfg(feature = "psk")]
     pub fn create_psk_binder(
         &self,
         transcript_hash: &CipherSuite::Hash,

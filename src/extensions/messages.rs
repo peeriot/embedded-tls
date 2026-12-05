@@ -1,9 +1,11 @@
+#[cfg(feature = "psk")]
+use crate::extensions::extension_data::pre_shared_key::PreSharedKeyClientHello;
 use crate::extensions::{
     extension_data::{
         alpn::AlpnProtocolNameList,
         key_share::{KeyShareClientHello, KeyShareServerHello},
         max_fragment_length::MaxFragmentLength,
-        pre_shared_key::{PreSharedKeyClientHello, PreSharedKeyServerHello},
+        pre_shared_key::PreSharedKeyServerHello,
         psk_key_exchange_modes::PskKeyExchangeModes,
         server_name::{ServerNameList, ServerNameResponse},
         signature_algorithms::SignatureAlgorithms,
@@ -23,6 +25,7 @@ extension_group! {
         SignatureAlgorithms(SignatureAlgorithms<25>),
         SupportedGroups(SupportedGroups<13>),
         KeyShare(KeyShareClientHello<'a, 2>),
+        #[cfg(feature = "psk")]
         PreSharedKey(PreSharedKeyClientHello<'a, 4>),
         PskKeyExchangeModes(PskKeyExchangeModes<4>),
         SignatureAlgorithmsCert(SignatureAlgorithmsCert<25>),

@@ -433,8 +433,9 @@ fn client_hello<'r, CipherSuite>(
 where
     CipherSuite: TlsCipherSuite,
 {
-    key_schedule.initialize_early_secret(config.psk.as_ref().map(|p| p.0))?;
-    handshake.psk_identities = config.psk.as_ref().map_or(0, |p| p.1.len());
+    let psk = config.offered_psk();
+    key_schedule.initialize_early_secret(psk.map(|p| p.0))?;
+    handshake.psk_identities = psk.map_or(0, |p| p.1);
     let (write_key_schedule, read_key_schedule) = key_schedule.as_split();
     let client_hello = ClientRecord::client_hello(config)?;
     let slice = tx_buf.write_record(&client_hello, write_key_schedule, Some(read_key_schedule))?;

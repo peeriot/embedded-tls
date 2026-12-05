@@ -16,6 +16,7 @@ impl<'b> CryptoBuffer<'b> {
         }
     }
 
+    #[cfg(any(feature = "psk", test))]
     pub(crate) fn wrap(buf: &'b mut [u8]) -> Self {
         Self {
             buf,

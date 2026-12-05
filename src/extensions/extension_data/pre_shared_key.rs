@@ -3,8 +3,10 @@ use crate::buffer::CryptoBuffer;
 use crate::TlsError;
 use crate::parse_buffer::{ParseBuffer, ParseError};
 
+#[cfg(feature = "psk")]
 use heapless::Vec;
 
+#[cfg(feature = "psk")]
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct PreSharedKeyClientHello<'a, const N: usize> {
@@ -12,6 +14,7 @@ pub struct PreSharedKeyClientHello<'a, const N: usize> {
     pub hash_size: usize,
 }
 
+#[cfg(feature = "psk")]
 impl<const N: usize> PreSharedKeyClientHello<'_, N> {
     pub fn parse(_buf: &mut ParseBuffer) -> Result<Self, ParseError> {
         unimplemented!()

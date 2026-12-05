@@ -13,9 +13,12 @@ use ml_kem::{DecapsulationKey, FromSeed, KeyExport, MlKem768};
 use crate::TlsError;
 use crate::buffer::CryptoBuffer;
 use crate::config::{TlsCipherSuite, TlsConfig};
-use crate::crypto::{ByteArray, TlsHash};
+#[cfg(feature = "psk")]
+use crate::crypto::ByteArray;
+use crate::crypto::TlsHash;
 use crate::extensions::extension_data::alpn::AlpnProtocolNameList;
 use crate::extensions::extension_data::key_share::{KeyShareClientHello, KeyShareEntry};
+#[cfg(feature = "psk")]
 use crate::extensions::extension_data::pre_shared_key::PreSharedKeyClientHello;
 use crate::extensions::extension_data::psk_key_exchange_modes::{
     PskKeyExchangeMode, PskKeyExchangeModes,
@@ -26,7 +29,9 @@ use crate::extensions::extension_data::supported_groups::{NamedGroup, SupportedG
 use crate::extensions::extension_data::supported_versions::{SupportedVersionsClientHello, TLS13};
 use crate::extensions::messages::ClientHelloExtension;
 use crate::handshake::{LEGACY_VERSION, Random};
-use crate::key_schedule::{HashOutput, WriteKeySchedule};
+#[cfg(feature = "psk")]
+use crate::key_schedule::HashOutput;
+use crate::key_schedule::WriteKeySchedule;
 
 pub struct ClientHello<'config, CipherSuite>
 where
@@ -47,7 +52,7 @@ where
     pub fn new(config: &'config TlsConfig<'config>) -> Result<Self, TlsError> {
         // RFC 9846, section 9.2: a ClientHello without a pre-shared key must offer signature
         // schemes, and a server that receives one without either aborts the handshake.
-        if config.signature_schemes.is_empty() && config.psk.is_none() {
+        if config.signature_schemes.is_empty() && config.offered_psk().is_none() {
             return Err(TlsError::MissingPsk);
         }
 
@@ -153,6 +158,7 @@ where
             // extensions MAY appear in any order, with the exception of
             // "pre_shared_key" which MUST be the last extension in
             // the ClientHello.
+            #[cfg(feature = "psk")]
             if let Some((_, identities)) = &self.config.psk {
                 ClientHelloExtension::PreSharedKey(PreSharedKeyClientHello {
                     identities: identities.clone(),
@@ -225,10 +231,15 @@ where
         .encode(buf)
     }
 
+    #[cfg_attr(
+        not(feature = "psk"),
+        allow(clippy::unused_self, clippy::unnecessary_wraps)
+    )]
     pub fn finalize(
         &self,
         enc_buf: &mut [u8],
         transcript: &mut CipherSuite::Hash,
+        #[cfg_attr(not(feature = "psk"), allow(unused_variables))]
         write_key_schedule: &mut WriteKeySchedule<CipherSuite>,
     ) -> Result<(), TlsError> {
         // Special case for PSK which needs to:
@@ -239,6 +250,7 @@ where
         //
         // This causes a few issues since lengths must be correctly inside the payload,
         // but won't actually be added to the record buffer until the end.
+        #[cfg(feature = "psk")]
         if let Some((_, identities)) = &self.config.psk {
             let binders_len = identities.len() * (1 + HashOutput::<CipherSuite>::LEN);
 
@@ -256,10 +268,10 @@ where
             }
 
             transcript.update(&enc_buf[binders_pos - 2..]);
-        } else {
-            transcript.update(enc_buf);
+            return Ok(());
         }
 
+        transcript.update(enc_buf);
         Ok(())
     }
 }
@@ -333,6 +345,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "psk")]
     fn signature_algorithms_is_left_out_when_no_scheme_is_enabled() {
         let mut config = TlsConfig::new().with_psk(&[0; 32], &[b"client"]);
         config.signature_schemes.clear();
@@ -348,6 +361,16 @@ mod tests {
             ClientHello::<Aes128GcmSha256>::new(&config),
             Err(TlsError::MissingPsk)
         ));
+    }
+
+    /// Without `psk` the client offers no pre-shared key, so a server that selects one is
+    /// refused.
+    #[test]
+    #[cfg(not(feature = "psk"))]
+    fn a_build_without_psk_offers_no_pre_shared_key() {
+        let config = TlsConfig::new();
+        assert!(config.offered_psk().is_none());
+        assert!(!extension_types(&config).contains(&(ExtensionType::PreSharedKey as u16)));
     }
 
     #[test]

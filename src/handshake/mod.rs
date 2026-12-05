@@ -13,6 +13,7 @@ use crate::parse_buffer::{ParseBuffer, ParseError};
 use crate::{buffer::CryptoBuffer, key_schedule::WriteKeySchedule};
 use core::fmt::{Debug, Formatter};
 
+#[cfg(feature = "psk")]
 pub mod binder;
 pub mod certificate;
 pub mod certificate_request;

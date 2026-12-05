@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A server `CertificateRequest` after the server's `Certificate`, after the server selected a pre-shared key, or after an earlier `CertificateRequest`, is refused with `InvalidHandshake`; the client no longer sends its certificate in a PSK handshake. A server `Certificate` with an empty certificate list is refused with a `decode_error` alert before the verifier sees it.
 - With `mlkem`, a server hybrid key share of the wrong length is refused with `InvalidKeyShare` instead of panicking, and a build with `mlkem` and without `x25519` compiles.
 - `PrivateKey::EcdsaP256` needs the new default feature `p256-key`. Without it the crate links no P-256 signing code, `from_sec1_der` and `from_ec_bytes` refuse a P-256 key, and a client signs through `PrivateKey::External`. `p256` alone keeps the P-256 key exchange and signature verification.
+- `TlsConfig::with_psk` needs the new default feature `psk`. Without it the client offers no pre-shared key, computes no binder, and refuses a server that selects one.
 
 ## 0.19.0 - 2026-06-01
 
