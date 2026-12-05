@@ -1583,14 +1583,15 @@ mod tests {
         verify_client_signature(&second_hash, second_signature);
     }
 
-    /// An external signer of `mldsa44` signatures, 2,420 bytes, each byte the length's low byte.
-    #[cfg(feature = "mldsa44-external")]
-    struct MlDsa44Signer;
+    /// An external ML-DSA signer: signatures of the scheme and length it is given, each byte the
+    /// length's low byte.
+    #[cfg(any(feature = "mldsa44-external", feature = "mldsa65-external"))]
+    struct MlDsaSigner(crate::SignatureScheme, usize);
 
-    #[cfg(feature = "mldsa44-external")]
-    impl crate::config::SigningKey for MlDsa44Signer {
+    #[cfg(any(feature = "mldsa44-external", feature = "mldsa65-external"))]
+    impl crate::config::SigningKey for MlDsaSigner {
         fn signature_scheme(&self) -> crate::SignatureScheme {
-            crate::SignatureScheme::MlDsa44
+            self.0
         }
 
         fn sign(
@@ -1599,9 +1600,9 @@ mod tests {
             out: &mut [u8],
         ) -> Result<usize, crate::config::SigningError> {
             let signature = out
-                .get_mut(..2420)
+                .get_mut(..self.1)
                 .ok_or(crate::config::SigningError::BufferTooSmall)?;
-            signature.fill(2420u16 as u8);
+            signature.fill(self.1 as u8);
             Ok(signature.len())
         }
     }
@@ -1611,7 +1612,25 @@ mod tests {
     #[test]
     #[cfg(feature = "mldsa44-external")]
     fn an_ml_dsa_44_signature_goes_out_whole() {
-        let key = PrivateKey::External(&MlDsa44Signer);
+        static SIGNER: MlDsaSigner = MlDsaSigner(crate::SignatureScheme::MlDsa44, 2420);
+        assert_ml_dsa_signature_goes_out_whole(&SIGNER);
+    }
+
+    /// The client's `CertificateVerify` carries an external key's ML-DSA-65 signature whole,
+    /// under `mldsa65`.
+    #[test]
+    #[cfg(feature = "mldsa65-external")]
+    fn an_ml_dsa_65_signature_goes_out_whole() {
+        static SIGNER: MlDsaSigner = MlDsaSigner(crate::SignatureScheme::MlDsa65, 3309);
+        assert_ml_dsa_signature_goes_out_whole(&SIGNER);
+    }
+
+    /// The external signer's signature goes out whole in the client's `CertificateVerify`,
+    /// under its scheme.
+    #[cfg(any(feature = "mldsa44-external", feature = "mldsa65-external"))]
+    fn assert_ml_dsa_signature_goes_out_whole(signer: &'static MlDsaSigner) {
+        let MlDsaSigner(scheme, len) = *signer;
+        let key = PrivateKey::External(signer);
         let (result, _, plaintext) = certificate_verify_record(Some(&key));
         assert!(matches!(result, Ok(State::ClientFinished)), "{result:?}");
         let (content_type, message) = plaintext.split_last().unwrap();
@@ -1619,10 +1638,14 @@ mod tests {
         assert_eq!(message[0], HandshakeType::CertificateVerify as u8);
         assert_eq!(
             u16::from_be_bytes([message[4], message[5]]),
-            crate::SignatureScheme::MlDsa44.as_u16()
+            scheme.as_u16()
         );
-        assert_eq!(u16::from_be_bytes([message[6], message[7]]), 2420);
-        assert_eq!(message[8..], [2420u16 as u8; 2420]);
+        assert_eq!(
+            usize::from(u16::from_be_bytes([message[6], message[7]])),
+            len
+        );
+        assert!(message[8..].iter().all(|&byte| byte == len as u8));
+        assert_eq!(message[8..].len(), len);
     }
 
     /// An external signer that fails, like a secure element that refuses to sign.

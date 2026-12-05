@@ -75,4 +75,7 @@ mlkem-external = []
 # The client's `CertificateVerify` holds an ML-DSA-44 signature, 2,420 bytes, which a
 # `PrivateKey::External` signing `mldsa44` (0x0904) writes.
 mldsa44-external = []
+# The client's `CertificateVerify` holds an ML-DSA-65 signature, 3,309 bytes, which a
+# `PrivateKey::External` signing `mldsa65` (0x0905) writes. It outranks `mldsa44-external`.
+mldsa65-external = []
 exporter = []
