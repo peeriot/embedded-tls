@@ -748,7 +748,7 @@ where
     CipherSuite: TlsCipherSuite,
 {
     let message = certificate_verify_message(
-        b"TLS 1.3, client CertificateVerify ",
+        b"TLS 1.3, client CertificateVerify\x00",
         key_schedule.transcript_hash().clone().finalize().as_ref(),
     )?;
     let record = ClientRecord::Handshake(
