@@ -110,13 +110,45 @@ impl<'a> WriteBuffer<'a> {
     where
         CipherSuite: TlsCipherSuite,
     {
-        write_record(
+        self.encode_record(record, write_key_schedule, read_key_schedule)?;
+        self.close_record(write_key_schedule)
+    }
+
+    /// Encodes `record` into a new open record, and a handshake message into the transcript.
+    /// A record that fails to encode leaves the buffer as it was; one whose payload fails, the
+    /// transcript too.
+    pub(crate) fn encode_record<CipherSuite>(
+        &mut self,
+        record: &ClientRecord<CipherSuite>,
+        write_key_schedule: &mut WriteKeySchedule<CipherSuite>,
+        read_key_schedule: Option<&mut ReadKeySchedule<CipherSuite>>,
+    ) -> Result<(), TlsError>
+    where
+        CipherSuite: TlsCipherSuite,
+    {
+        encode_record(
             self.buffer,
             &mut self.pos,
             &mut self.current_header,
             record,
             write_key_schedule,
             read_key_schedule,
+        )
+    }
+
+    /// Seals the open record and returns it, leaving the buffer empty.
+    pub(crate) fn close_record<CipherSuite>(
+        &mut self,
+        write_key_schedule: &mut WriteKeySchedule<CipherSuite>,
+    ) -> Result<&[u8], TlsError>
+    where
+        CipherSuite: TlsCipherSuite,
+    {
+        close_record(
+            self.buffer,
+            &mut self.pos,
+            &mut self.current_header,
+            write_key_schedule,
         )
     }
 }
@@ -321,14 +353,14 @@ where
     Ok(&buffer[..len])
 }
 
-fn write_record<'a, CipherSuite>(
-    buffer: &'a mut [u8],
+fn encode_record<CipherSuite>(
+    buffer: &mut [u8],
     pos: &mut usize,
     current_header: &mut Option<ClientRecordHeader>,
     record: &ClientRecord<CipherSuite>,
     write_key_schedule: &mut WriteKeySchedule<CipherSuite>,
     read_key_schedule: Option<&mut ReadKeySchedule<CipherSuite>>,
-) -> Result<&'a [u8], TlsError>
+) -> Result<(), TlsError>
 where
     CipherSuite: TlsCipherSuite,
 {
@@ -336,8 +368,9 @@ where
         return Err(TlsError::InternalError);
     }
 
+    let start = *pos;
     start_record(buffer, pos, current_header, record.header())?;
-    with_buffer(buffer, pos, |buf| {
+    let encoded = with_buffer(buffer, pos, |buf| {
         let mut buf = buf.forward();
         record.encode_payload(&mut buf)?;
 
@@ -347,6 +380,10 @@ where
 
         record.finish_record(&mut buf, transcript, write_key_schedule)?;
         Ok(buf.rewind())
-    })?;
-    close_record(buffer, pos, current_header, write_key_schedule)
+    });
+    if encoded.is_err() {
+        *pos = start;
+        *current_header = None;
+    }
+    encoded
 }

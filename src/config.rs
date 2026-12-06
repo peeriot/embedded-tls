@@ -341,7 +341,10 @@ impl PrivateKey {
         }
     }
 
-    /// Sign `message`, writing the TLS encoding of the signature to `out`.
+    /// Sign `message`, writing the TLS encoding of the signature to the start of `out`.
+    ///
+    /// Returns the signature's length. A signature that does not fit `out` fails with
+    /// [`TlsError::EncodeError`].
     #[cfg_attr(
         not(any(
             feature = "p256-key",
@@ -351,11 +354,7 @@ impl PrivateKey {
         )),
         allow(unused_variables)
     )]
-    pub(crate) fn sign<const N: usize>(
-        &self,
-        message: &[u8],
-        out: &mut Vec<u8, N>,
-    ) -> Result<(), TlsError> {
+    pub(crate) fn sign(&self, message: &[u8], out: &mut [u8]) -> Result<usize, TlsError> {
         match *self {
             #[cfg(feature = "p256-key")]
             Self::EcdsaP256(ref key) => crate::crypto::sign_ecdsa_p256(key, message, out),
@@ -371,16 +370,14 @@ impl PrivateKey {
                 let signature = signing_key
                     .try_sign_with_rng(&mut crate::crypto::RsaRng, message)
                     .map_err(|_| TlsError::CryptoError)?;
-                out.clear();
-                out.extend_from_slice(&signature.to_bytes())
-                    .map_err(|_| TlsError::EncodeError)
+                crate::crypto::copy_signature(&signature.to_bytes(), out)
             }
             Self::External(key) => {
-                out.clear();
-                out.resize_default(N).map_err(|_| TlsError::EncodeError)?;
                 let len = key.sign(message, out).map_err(TlsError::from)?;
-                out.truncate(len);
-                Ok(())
+                if len > out.len() {
+                    return Err(TlsError::EncodeError);
+                }
+                Ok(len)
             }
         }
     }
@@ -768,10 +765,10 @@ mod tests {
     #[test]
     fn external_key_signature_is_truncated_to_the_length_written() {
         let key = PrivateKey::External(&ExternalEd25519);
-        let mut out = Vec::<u8, 128>::new();
-        key.sign(b"hello", &mut out).unwrap();
+        let mut out = [0; 128];
+        let len = key.sign(b"hello", &mut out).unwrap();
 
-        assert_eq!(out.len(), 64);
+        assert_eq!(len, 64);
         assert_eq!(out[0], 5);
         assert_eq!(out[1], 0xAB);
     }
@@ -779,11 +776,11 @@ mod tests {
     #[test]
     fn external_key_signing_twice_does_not_accumulate() {
         let key = PrivateKey::External(&ExternalEd25519);
-        let mut out = Vec::<u8, 128>::new();
+        let mut out = [0; 128];
         key.sign(b"hello", &mut out).unwrap();
-        key.sign(b"hi", &mut out).unwrap();
+        let len = key.sign(b"hi", &mut out).unwrap();
 
-        assert_eq!(out.len(), 64);
+        assert_eq!(len, 64);
         assert_eq!(out[0], 2);
     }
 
@@ -810,7 +807,7 @@ mod tests {
     #[test]
     fn external_key_propagates_signing_errors() {
         let key = PrivateKey::External(&TooBig);
-        let mut out = Vec::<u8, 128>::new();
+        let mut out = [0; 128];
         assert!(key.sign(b"hello", &mut out).is_err());
     }
 

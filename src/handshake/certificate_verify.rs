@@ -1,4 +1,5 @@
 use crate::TlsError;
+use crate::config::PrivateKey;
 use crate::extensions::extension_data::signature_algorithms::SignatureScheme;
 use crate::parse_buffer::ParseBuffer;
 
@@ -53,17 +54,30 @@ const SIGNATURE_SIZE: usize = 512;
 )))]
 const SIGNATURE_SIZE: usize = 104;
 
+/// The client's `CertificateVerify`: `key`'s signature over `message`, made as the message is
+/// encoded, straight into the record being written.
 #[derive(Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub struct CertificateVerify {
-    pub(crate) signature_scheme: SignatureScheme,
-    pub(crate) signature: heapless::Vec<u8, SIGNATURE_SIZE>,
+pub struct CertificateVerify<'a> {
+    key: &'a PrivateKey,
+    message: &'a [u8],
 }
 
-impl CertificateVerify {
+impl<'a> CertificateVerify<'a> {
+    /// The `CertificateVerify` of `key` over `message`, the content of RFC 8446 section 4.4.3.
+    pub(crate) fn new(key: &'a PrivateKey, message: &'a [u8]) -> Self {
+        Self { key, message }
+    }
+
+    /// Writes the signature scheme, then signs into the space after the length prefix, at most
+    /// [`SIGNATURE_SIZE`] bytes. A failed signature leaves an error and no length set.
     pub(crate) fn encode(&self, buf: &mut CryptoBuffer<'_>) -> Result<(), TlsError> {
-        buf.push_u16(self.signature_scheme.as_u16())?;
-        buf.with_u16_length(|buf| buf.extend_from_slice(self.signature.as_slice()))?;
-        Ok(())
+        buf.push_u16(self.key.signature_scheme().as_u16())?;
+        buf.with_u16_length(|buf| {
+            let len = self
+                .key
+                .sign(self.message, buf.unfilled_mut(SIGNATURE_SIZE))?;
+            buf.advance(len)
+        })
     }
 }

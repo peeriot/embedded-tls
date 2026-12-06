@@ -119,6 +119,29 @@ impl<'b> CryptoBuffer<'b> {
         self.extend_internal(other)
     }
 
+    /// The free space after the content, at most `max` bytes, for a writer that fills it in
+    /// place; [`CryptoBuffer::advance`] then adds what it wrote to the content.
+    pub(crate) fn unfilled_mut(&mut self, max: usize) -> &mut [u8] {
+        let start = self.offset + self.len;
+        let end = start + usize::min(max, self.space());
+        &mut self.buf[start..end]
+    }
+
+    /// Adds the first `count` bytes of the free space, written through
+    /// [`CryptoBuffer::unfilled_mut`], to the content.
+    pub(crate) fn advance(&mut self, count: usize) -> Result<(), TlsError> {
+        if self.space() < count {
+            error!(
+                "Failed to advance buffer. Space: {} required: {}",
+                self.space(),
+                count
+            );
+            return Err(TlsError::InsufficientSpace);
+        }
+        self.len += count;
+        Ok(())
+    }
+
     fn truncate_internal(&mut self, len: usize) {
         if len <= self.capacity() - self.offset {
             self.len = len;
@@ -289,5 +312,25 @@ mod test {
 
         let c = c.offset(0);
         assert_eq!(&[1, 2, 3, 4, 10, 11, 12, 13], c.as_slice());
+    }
+
+    /// A writer fills the free space in place, capped at its limit and at the buffer's end, and
+    /// `advance` counts what it wrote, never past the end.
+    #[test]
+    fn written_in_place() {
+        let mut buf = [0; 8];
+        let mut c = CryptoBuffer::wrap(&mut buf);
+        c.push(1).unwrap();
+
+        assert_eq!(c.unfilled_mut(3).len(), 3);
+        assert_eq!(c.unfilled_mut(100).len(), 7);
+        c.unfilled_mut(2).copy_from_slice(&[2, 3]);
+        c.advance(2).unwrap();
+        assert_eq!(&[1, 2, 3], c.as_slice());
+
+        assert!(c.advance(6).is_err());
+        assert_eq!(c.len(), 3);
+        c.advance(5).unwrap();
+        assert!(c.unfilled_mut(1).is_empty());
     }
 }

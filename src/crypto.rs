@@ -310,25 +310,31 @@ pub(crate) fn ecdsa_signature_from_der<const N: usize>(
     Ok((uint_to_array(signature.r)?, uint_to_array(signature.s)?))
 }
 
-/// Encode an ECDSA signature `(r, s)` as a DER `ECDSA-Sig-Value`.
+/// Encode an ECDSA signature `(r, s)` as a DER `ECDSA-Sig-Value` at the start of `out`, and
+/// return its length.
 #[cfg(any(feature = "p256-key", feature = "p384", test))]
-pub(crate) fn ecdsa_signature_to_der<const N: usize>(
+pub(crate) fn ecdsa_signature_to_der(
     r: &[u8],
     s: &[u8],
-    out: &mut Vec<u8, N>,
-) -> Result<(), TlsError> {
+    out: &mut [u8],
+) -> Result<usize, TlsError> {
     let signature = EcdsaSigValue {
         r: UintRef::new(r).map_err(|_| TlsError::EncodeError)?,
         s: UintRef::new(s).map_err(|_| TlsError::EncodeError)?,
     };
-    // Two 48-byte integers, each with a possible leading zero, plus headers.
-    let mut buf = [0u8; 104];
-    let encoded = signature
-        .encode_to_slice(&mut buf)
-        .map_err(|_| TlsError::EncodeError)?;
-    out.clear();
-    out.extend_from_slice(encoded)
+    signature
+        .encode_to_slice(out)
+        .map(<[u8]>::len)
         .map_err(|_| TlsError::EncodeError)
+}
+
+/// Copy `signature` to the start of `out`, and return its length.
+#[cfg(any(feature = "ed25519", feature = "rsa"))]
+pub(crate) fn copy_signature(signature: &[u8], out: &mut [u8]) -> Result<usize, TlsError> {
+    out.get_mut(..signature.len())
+        .ok_or(TlsError::EncodeError)?
+        .copy_from_slice(signature);
+    Ok(signature.len())
 }
 
 /// Parse a SEC1 `ECPrivateKey` and return the raw private scalar.
@@ -386,13 +392,14 @@ pub(crate) fn verify_ecdsa_p384(
         .map_err(|_| TlsError::InvalidSignature)
 }
 
-/// Sign `message` with ECDSA/P-256 over SHA-256, writing the DER-encoded signature to `out`.
+/// Sign `message` with ECDSA/P-256 over SHA-256, writing the DER-encoded signature to the start
+/// of `out`, and return its length.
 #[cfg(feature = "p256-key")]
-pub(crate) fn sign_ecdsa_p256<const N: usize>(
+pub(crate) fn sign_ecdsa_p256(
     key: &embassy_crypto::p256::SigningKey,
     message: &[u8],
-    out: &mut Vec<u8, N>,
-) -> Result<(), TlsError> {
+    out: &mut [u8],
+) -> Result<usize, TlsError> {
     let digest = embassy_crypto::Sha256::digest(message);
     let signature = key
         .sign_prehash(&digest)
@@ -400,13 +407,14 @@ pub(crate) fn sign_ecdsa_p256<const N: usize>(
     ecdsa_signature_to_der(signature.r(), signature.s(), out)
 }
 
-/// Sign `message` with ECDSA/P-384 over SHA-384, writing the DER-encoded signature to `out`.
+/// Sign `message` with ECDSA/P-384 over SHA-384, writing the DER-encoded signature to the start
+/// of `out`, and return its length.
 #[cfg(feature = "p384")]
-pub(crate) fn sign_ecdsa_p384<const N: usize>(
+pub(crate) fn sign_ecdsa_p384(
     key: &embassy_crypto::p384::SigningKey,
     message: &[u8],
-    out: &mut Vec<u8, N>,
-) -> Result<(), TlsError> {
+    out: &mut [u8],
+) -> Result<usize, TlsError> {
     let digest = embassy_crypto::Sha384::digest(message);
     let signature = key
         .sign_prehash(&digest)
@@ -436,17 +444,16 @@ pub(crate) fn verify_ed25519(
         .map_err(|_| TlsError::InvalidSignature)
 }
 
-/// Sign `message` with Ed25519, writing the 64-byte signature to `out`.
+/// Sign `message` with Ed25519, writing the 64-byte signature to the start of `out`, and
+/// return its length.
 #[cfg(feature = "ed25519")]
-pub(crate) fn sign_ed25519<const N: usize>(
+pub(crate) fn sign_ed25519(
     key: &embassy_crypto::ed25519::SigningKey,
     message: &[u8],
-    out: &mut Vec<u8, N>,
-) -> Result<(), TlsError> {
+    out: &mut [u8],
+) -> Result<usize, TlsError> {
     let signature = key.sign(message).map_err(|_| TlsError::CryptoError)?;
-    out.clear();
-    out.extend_from_slice(signature.as_bytes())
-        .map_err(|_| TlsError::EncodeError)
+    copy_signature(signature.as_bytes(), out)
 }
 
 // ---------------------------------------------------------------------------
@@ -519,23 +526,24 @@ mod tests {
         s[0] = 0x00;
         s[1] = 0x00;
 
-        let mut der = Vec::<u8, 104>::new();
-        ecdsa_signature_to_der(&r, &s, &mut der).unwrap();
+        let mut out = [0; 104];
+        let len = ecdsa_signature_to_der(&r, &s, &mut out).unwrap();
+        let der = &out[..len];
         // 0x30 len 0x02 0x21 0x00 r[32] 0x02 0x1e s[2..]
         assert_eq!(der.len(), 2 + 2 + 33 + 2 + 30);
         assert_eq!(&der[..5], &[0x30, 67, 0x02, 33, 0x00]);
 
-        let (r2, s2) = ecdsa_signature_from_der::<32>(&der).unwrap();
+        let (r2, s2) = ecdsa_signature_from_der::<32>(der).unwrap();
         assert_eq!(r, r2);
         assert_eq!(s, s2);
     }
 
     #[test]
     fn ecdsa_der_rejects_trailing_data() {
-        let mut der = Vec::<u8, 104>::new();
-        ecdsa_signature_to_der(&[1u8; 32], &[2u8; 32], &mut der).unwrap();
-        der.push(0).unwrap();
-        assert!(ecdsa_signature_from_der::<32>(&der).is_err());
+        let mut out = [0; 104];
+        let len = ecdsa_signature_to_der(&[1u8; 32], &[2u8; 32], &mut out).unwrap();
+        out[len] = 0;
+        assert!(ecdsa_signature_from_der::<32>(&out[..=len]).is_err());
     }
 
     #[test]
@@ -554,9 +562,8 @@ mod tests {
         let key = embassy_crypto::ed25519::SigningKey::from_bytes(&[7u8; 32]);
         let public_key = key.verifying_key().unwrap().to_bytes();
 
-        let mut signature = Vec::<u8, 64>::new();
-        sign_ed25519(&key, b"hello", &mut signature).unwrap();
-        assert_eq!(signature.len(), 64);
+        let mut signature = [0; 64];
+        assert_eq!(sign_ed25519(&key, b"hello", &mut signature).unwrap(), 64);
         verify_ed25519(&public_key, b"hello", &signature).unwrap();
         assert!(verify_ed25519(&public_key, b"hellp", &signature).is_err());
         assert!(verify_ed25519(&public_key[..31], b"hello", &signature).is_err());

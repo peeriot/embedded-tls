@@ -713,47 +713,51 @@ fn client_cert_verify<'r, CipherSuite>(
 where
     CipherSuite: TlsCipherSuite,
 {
-    let signed = private_key
-        .ok_or(TlsError::InvalidPrivateKey)
-        .and_then(|key| {
-            let msg = certificate_verify_message(
-                b"TLS 1.3, client CertificateVerify\x00",
-                key_schedule.transcript_hash().clone().finalize().as_ref(),
-            )?;
-
-            let mut signature = heapless::Vec::new();
-            key.sign(&msg, &mut signature)?;
-
-            trace!("Signature: {:?} ({})", signature, signature.len());
-
-            Ok(CertificateVerify {
-                signature_scheme: key.signature_scheme(),
-                signature,
-            })
-        });
-
-    let (result, record) = match signed {
-        Ok(certificate_verify) => (
-            Ok(State::ClientFinished),
-            ClientRecord::Handshake(ClientHandshake::ClientCertVerify(certificate_verify), true),
-        ),
-        Err(e) => {
-            error!("Failed to sign CertificateVerify: {:?}", e);
-            (
-                Err(e),
-                ClientRecord::Alert(
-                    Alert::new(AlertLevel::Warning, AlertDescription::CloseNotify),
-                    true,
-                ),
-            )
-        }
+    let result = match private_key {
+        Some(key) => encode_certificate_verify(key_schedule, key, buffer),
+        None => Err(TlsError::InvalidPrivateKey),
     };
 
     let (write_key_schedule, read_key_schedule) = key_schedule.as_split();
+    let result = match result {
+        Ok(()) => Ok(State::ClientFinished),
+        Err(e) => {
+            error!("Failed to sign CertificateVerify: {:?}", e);
+            buffer.encode_record(
+                &ClientRecord::close_notify(true),
+                write_key_schedule,
+                Some(read_key_schedule),
+            )?;
+            Err(e)
+        }
+    };
 
     buffer
-        .write_record(&record, write_key_schedule, Some(read_key_schedule))
+        .close_record(write_key_schedule)
         .map(|slice| (result, slice))
+}
+
+/// Encodes the client's `CertificateVerify` into `buffer`, `key` signing the transcript straight
+/// into the record. A failed signature leaves `buffer` and the transcript as they were.
+fn encode_certificate_verify<CipherSuite>(
+    key_schedule: &mut KeySchedule<CipherSuite>,
+    key: &PrivateKey,
+    buffer: &mut WriteBuffer,
+) -> Result<(), TlsError>
+where
+    CipherSuite: TlsCipherSuite,
+{
+    let message = certificate_verify_message(
+        b"TLS 1.3, client CertificateVerify ",
+        key_schedule.transcript_hash().clone().finalize().as_ref(),
+    )?;
+    let record = ClientRecord::Handshake(
+        ClientHandshake::ClientCertVerify(CertificateVerify::new(key, &message)),
+        true,
+    );
+
+    let (write_key_schedule, read_key_schedule) = key_schedule.as_split();
+    buffer.encode_record(&record, write_key_schedule, Some(read_key_schedule))
 }
 
 fn client_finished<'r, CipherSuite>(
@@ -1680,6 +1684,51 @@ mod tests {
         ) -> Result<usize, crate::config::SigningError> {
             Err(crate::config::SigningError::BufferTooSmall)
         }
+    }
+
+    /// An external signer that claims more bytes than the space it was given.
+    struct OverclaimingSigner;
+
+    impl crate::config::SigningKey for OverclaimingSigner {
+        fn signature_scheme(&self) -> crate::SignatureScheme {
+            crate::SignatureScheme::EcdsaSecp256r1Sha256
+        }
+
+        fn sign(
+            &self,
+            _message: &[u8],
+            out: &mut [u8],
+        ) -> Result<usize, crate::config::SigningError> {
+            Ok(out.len() + 1)
+        }
+    }
+
+    #[test]
+    fn a_signer_that_claims_more_than_it_was_given_fails_the_handshake() {
+        let key = PrivateKey::External(&OverclaimingSigner);
+        let (result, _, plaintext) = certificate_verify_record(Some(&key));
+        assert!(matches!(result, Err(TlsError::EncodeError)), "{result:?}");
+        assert_eq!(plaintext.last(), Some(&(ContentType::Alert as u8)));
+    }
+
+    /// A failed signature leaves the transcript as it was: the alert's record is the only one
+    /// written, and the transcript hash is the one before the `CertificateVerify`.
+    #[test]
+    fn a_failed_signature_leaves_the_transcript() {
+        let (_, mut key_schedule) = after_server_hello();
+        let before = key_schedule.transcript_hash().clone().finalize();
+        let key = PrivateKey::External(&FailingSigner);
+        let mut buf = [0; 4096];
+        let mut buffer = WriteBuffer::new(&mut buf);
+        let (result, record) =
+            client_cert_verify(&mut key_schedule, Some(&key), &mut buffer).unwrap();
+        assert!(result.is_err());
+        // Header, alert (2 bytes), content type, tag.
+        assert_eq!(
+            record.len(),
+            crate::record::RecordHeader::LEN + 2 + 1 + TAG_LEN
+        );
+        assert_eq!(key_schedule.transcript_hash().clone().finalize(), before);
     }
 
     #[test]

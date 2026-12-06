@@ -69,7 +69,7 @@ where
     CipherSuite: TlsCipherSuite,
 {
     ClientCert(CertificateRef<'a>),
-    ClientCertVerify(CertificateVerify),
+    ClientCertVerify(CertificateVerify<'a>),
     ClientHello(ClientHello<'config, CipherSuite>),
     Finished(Finished<CipherSuite::Hash>),
 }
